@@ -2,7 +2,8 @@
 
 A small HTTP API that turns the flat files written by
 `docker/scripts/collect_platform.sh`, `collect_gpu.sh` and `collect_npu.py`
-into a live, pollable JSON time series (CPU / GPU / NPU / memory / power).
+into a live, pollable JSON time series (CPU / GPU / NPU / memory / power /
+memory bandwidth).
 
 `performance-tools` already ran those collectors inside a privileged Docker
 container (`docker/Dockerfile` + `docker/docker-compose.yaml`, used today by
@@ -47,7 +48,13 @@ directly on the host once the container is up — no port publishing needed.
 | Method & path | Returns |
 |---|---|
 | `GET /health` | `{"status": "ok"}` |
-| `GET /metrics` | `{"cpu_utilization": [...], "gpu_utilization": [...], "npu_utilization": [...], "memory": [...], "power": [...]}` |
+| `GET /metrics` | `{"cpu_utilization": [...], "gpu_utilization": [...], "npu_utilization": [...], "memory": [...], "power": [...], "mem_bandwidth": [...]}` |
 | `GET /platform-info` | `{"Processor": "...", "iGPU": "...", "NPU": "...", "Memory": "...", "Storage": "..."}` |
 | `GET /memory` | Latest single memory snapshot |
 | `GET /device-config` | `{}` unless `DEVICE_CONFIG_PATH` is set (see above) |
+
+`mem_bandwidth` rows are `[timestamp_iso, read_gbps, write_gbps]`: DRAM traffic from
+the per-socket `READ` / `WRITE` columns of `pcm.csv` (Intel PCM, 1 s samples, summed over
+sockets). The general `pcm` collector runs on every CPU, so this works on client parts
+(e.g. Core Ultra, where CPU, iGPU and NPU share DRAM) as well as Xeon. It is `[]` when
+PCM has no memory-controller access.

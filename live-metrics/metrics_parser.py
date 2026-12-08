@@ -36,6 +36,9 @@ try:
 except (TypeError, ValueError):
     _GPU_MAX_POINTS = 300
 
+# pcm.csv grows for as long as PCM runs; 64 KB holds well over 60 one-second rows.
+_PCM_TAIL_BYTES = 64 * 1024
+
 
 def _results_dir() -> Path:
     return Path(os.getenv("RESULTS_DIR", "/tmp/results"))
@@ -270,6 +273,57 @@ def build_power_series() -> List[List]:
     return series
 
 
+def build_mem_bandwidth_series() -> List[List]:
+    """
+    Parse DRAM traffic from pcm.csv (same `pcm 1 ...` output as
+    build_power_series()). Unlike the power columns, READ/WRITE are
+    per-socket columns, so both header rows are needed: row 1 holds the
+    group ('Socket 0', ...), row 2 the metric ('READ', 'WRITE'). Values are
+    GB per 1-second sample, i.e. GB/s, summed over sockets. The general
+    `pcm` tool reports these on client CPUs too (e.g. Core Ultra), where
+    the CPU, iGPU and NPU share DRAM -- so this is total platform traffic.
+    Only the file tail is read, and a row PCM is still writing is skipped.
+    Timestamps come from PCM's own Date/Time columns.
+    Returns [[timestamp_iso, read_gbps, write_gbps], ...], or [] if pcm.csv
+    or the READ/WRITE columns are unavailable.
+    """
+    try:
+        with _pcm_csv().open("rb") as f:
+            groups = next(csv.reader([f.readline().decode(errors="replace")]), [])
+            names = next(csv.reader([f.readline().decode(errors="replace")]), [])
+            header_end = f.tell()
+            f.seek(0, os.SEEK_END)
+            start = max(header_end, f.tell() - _PCM_TAIL_BYTES)
+            f.seek(start)
+            lines = f.read().decode(errors="replace").splitlines()
+    except (FileNotFoundError, OSError):
+        return []
+
+    if start > header_end:
+        lines = lines[1:]  # first line of a mid-file read is partial
+
+    try:
+        date_i, time_i = names.index("Date"), names.index("Time")
+    except ValueError:
+        return []
+    read_cols = [i for i, (g, n) in enumerate(zip(groups, names)) if g.startswith("Socket") and n == "READ"]
+    write_cols = [i for i, (g, n) in enumerate(zip(groups, names)) if g.startswith("Socket") and n == "WRITE"]
+    if not read_cols or not write_cols:
+        return []
+
+    series: List[List] = []
+    for row in csv.reader(lines):
+        if len(row) < len(names):
+            continue
+        try:
+            read = sum(float(row[i]) for i in read_cols)
+            write = sum(float(row[i]) for i in write_cols)
+        except ValueError:
+            continue
+        series.append([f"{row[date_i]}T{row[time_i]}", round(read, 2), round(write, 2)])
+    return series
+
+
 def parse_memory_usage() -> Optional[Dict[str, Any]]:
     """Return a single latest memory snapshot (for GET /memory)."""
     series = build_memory_series()
@@ -386,4 +440,5 @@ def build_metrics_payload(window: int = 60) -> Dict[str, Any]:
         "npu_utilization": tail(build_npu_series(), window),
         "memory": tail(build_memory_series(), window),
         "power": tail(build_power_series(), window),
+        "mem_bandwidth": tail(build_mem_bandwidth_series(), window),
     }
