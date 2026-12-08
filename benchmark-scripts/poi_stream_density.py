@@ -25,7 +25,7 @@ import time
 import psutil
 from datetime import datetime, UTC
 from dataclasses import dataclass, asdict
-from typing import Dict, List, Optional, Any
+from typing import Dict, Iterable, List, Optional, Any
 from pathlib import Path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s  %(message)s")
@@ -46,6 +46,28 @@ class BenchmarkConfig:
     single_run: bool = False
     single_run_scenes: int = 1
     results_dir: str = "./results"
+    # steady_state: KPI uses only samples whose frame timestamp is at or after
+    # the end of stabilisation; earlier samples are reported separately.
+    # startup_inclusive: KPI uses every sample since the iteration started.
+    latency_window: str = "steady_state"
+    # Seconds to keep collecting after stabilisation (steady_state only).
+    measure_duration: int = 120
+    # all_cameras: the target must hold for every active camera (worst camera).
+    # new_camera: only the camera added by this iteration is evaluated.
+    latency_scope: str = "all_cameras"
+    # Only VLM samples from this application are POI measurements; other
+    # applications' metrics files may sit in the same directories.
+    vlm_application: str = "Person-of-Interest"
+
+
+STATUS_PASS = "PASS"
+STATUS_FAIL = "FAIL"
+STATUS_INVALID = "INVALID"
+
+# unique_id the POI alert service uses for its all-camera VLM entries.
+AGGREGATE_VLM_ID = "person-of-interest"
+ALERTS_API_URL = "http://localhost:8000/api/v1/alerts"
+ALERTS_API_LIMIT = 200
 
 
 @dataclass
@@ -53,13 +75,25 @@ class IterationMetrics:
     """Metrics for one iteration"""
     num_scenes: int
     new_component: Optional[str]
-    latency_ms: float
+    status: str  # PASS | FAIL | INVALID
+    status_reason: str
     passed: bool
+    latency_ms: Optional[float]
+    latency_metric: str
+    latency_source: str  # vlm | alerts | none
+    latency_scope: str
+    latency_camera: Optional[str]
+    latency_reason: str
+    sample_count: int
+    startup_sample_count: int
+    startup_sample_count_by_source: Dict[str, int]
+    per_camera: Dict[str, Dict[str, Any]]
     memory_percent: float
     cpu_percent: float
     timestamp: str
-    detections: int
-    alerts: int
+    alerts: int  # alerts from the new camera (all cameras for baseline)
+    alerts_total: int  # alerts from every camera in this iteration
+    raw_evidence_dir: Optional[str]
     raw_metrics: Dict[str, Any]  # Raw metrics for debugging
 
 
@@ -98,16 +132,25 @@ class StreamDensityBenchmark:
         
         results = {
             "config": asdict(self.config),
+            "target_latency_ms": self.config.target_latency_ms,
+            "latency_metric": self.config.latency_metric,
+            "latency_window": self.config.latency_window,
+            "latency_scope": self.config.latency_scope,
             "iterations": [],
             "max_scenes": 0,
             "met_target": False,
+            "status": STATUS_FAIL,
+            "status_reason": "",
             "best_iteration": None,
             "timestamp": datetime.now().isoformat()
         }
         
         num_scenes = self.config.single_run_scenes if self.config.single_run else 1
         best_metrics = None
+        invalid_metrics = None
         max_iterations = 1 if self.config.single_run else self.config.max_iterations
+        steady_state = self.config.latency_window == "steady_state"
+        active_cameras: set = set()
         
         for iteration in range(1, max_iterations + 1):
             # Get new component name for this iteration
@@ -138,13 +181,16 @@ class StreamDensityBenchmark:
                 logger.info("Scaling POI to %d scene(s)...", num_scenes)
                 self._scale_poi(num_scenes)
             
-            # Wait for alert (tell POI to wait)
+            # Wait for alert (tell POI to wait). Stream-density waits already
+            # include the stabilisation sleep after the alert.
             if self.config.single_run:
                 got_alert = self._call_alert_script(
                     new_component,
                     self.config.benchmark_duration,
                     iteration_start,
                 )
+                if got_alert and steady_state:
+                    time.sleep(self.config.stabilise_duration)
             else:
                 got_alert = self._wait_for_alert_with_retry(
                     new_component, iteration_start
@@ -153,45 +199,68 @@ class StreamDensityBenchmark:
                     # Keep baseline behavior aligned with legacy implementation.
                     time.sleep(self.config.stabilise_duration)
             
+            # Samples whose frame timestamp precedes this mark are start-up
+            # samples; only later samples count toward a steady-state KPI.
+            steady_start = datetime.now(UTC) if steady_state else None
+            if steady_state and got_alert and self.config.measure_duration > 0:
+                logger.info(
+                    "Collecting steady-state samples for %ds", self.config.measure_duration
+                )
+                time.sleep(self.config.measure_duration)
+            
             # ================================================================
             # METRICS COLLECTION & LATENCY CALCULATION (IN PERFORMANCE TOOLS)
             # ================================================================
             
             # Read raw metrics files written by POI
-            raw_metrics = self._collect_raw_metrics(iteration_start)
+            raw_metrics = self._collect_raw_metrics(iteration_start, steady_start)
+            raw_dir = self._save_raw_evidence(iteration, raw_metrics)
 
             # Save alert thumbnails for this iteration (best-effort).
             _save_alert_thumbnails(self.config.results_dir, iteration=iteration, since=iteration_start)
             
             # Calculate latency from raw metrics (PURE PERFORMANCE TOOLS LOGIC)
-            latency_ms = self._calculate_latency_from_metrics(
+            # Every camera running at this density must have KPI samples:
+            # all scaled cameras, plus any camera seen earlier or seen only
+            # during this iteration's start-up.
+            active_cameras.update(self._expected_cameras(num_scenes))
+            active_cameras.update(_cameras_with_samples(raw_metrics))
+            selection = self._calculate_latency_from_metrics(
                 raw_metrics, 
                 component_filter=new_component,
-                metric_type=self.config.latency_metric
+                metric_type=self.config.latency_metric,
+                scope=self.config.latency_scope,
+                required_cameras=active_cameras,
+            )
+            status, status_reason = _determine_status(
+                selection, got_alert, new_component, self.config.target_latency_ms
             )
             
-            # Extract detections and alerts from raw metrics
-            detections = self._extract_detection_count(raw_metrics)
-            alerts = self._extract_alert_count(raw_metrics, new_component)
-            
-            # Create metrics object
             metrics = IterationMetrics(
                 num_scenes=num_scenes,
                 new_component=new_component or "baseline",
-                latency_ms=latency_ms,
-                passed=False,  # Will set below
+                status=status,
+                status_reason=status_reason,
+                passed=status == STATUS_PASS,
+                latency_ms=selection["latency_ms"],
+                latency_metric=self.config.latency_metric,
+                latency_source=selection["source"],
+                latency_scope=selection["scope"],
+                latency_camera=selection["camera"],
+                latency_reason=selection["reason"],
+                sample_count=selection["sample_count"],
+                startup_sample_count=selection["startup_sample_count"],
+                startup_sample_count_by_source=selection["startup_sample_count_by_source"],
+                per_camera=selection["per_camera"],
                 memory_percent=psutil.virtual_memory().percent,
                 cpu_percent=psutil.cpu_percent(interval=1),
                 timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                detections=detections,
-                alerts=alerts,
-                raw_metrics=raw_metrics
+                alerts=self._extract_alert_count(raw_metrics, new_component),
+                alerts_total=self._extract_total_alert_count(raw_metrics),
+                raw_evidence_dir=raw_dir,
+                raw_metrics=raw_metrics,
             )
-            
-            # DECISION: Determine pass/fail based on calculated latency
-            metrics.passed = self._determine_pass_fail(
-                metrics, got_alert, new_component
-            )
+            print(f"  {'✓' if metrics.passed else '✗'} {status} - {status_reason}")
             
             # Store iteration
             self._print_iteration(metrics)
@@ -203,20 +272,34 @@ class StreamDensityBenchmark:
             ):
                 best_metrics = metrics
             
-            # DECISION: Continue or stop based on pass/fail
+            # DECISION: Continue or stop based on status
+            if status == STATUS_INVALID:
+                invalid_metrics = metrics
+                logger.error("Iteration %d INVALID (%s) – stopping", iteration, status_reason)
+                break
             if not metrics.passed:
-                reason = "no alert" if (new_component and not got_alert) else "latency exceeded"
-                logger.info("Iteration %d failed (%s) – stopping", iteration, reason)
+                logger.info("Iteration %d failed (%s) – stopping", iteration, status_reason)
                 break
             
             # DECISION: Scale up for next iteration
             num_scenes += self.config.scene_increment
         
-        # Finalize results
+        # Finalize results. Missing measurements make the whole run INVALID:
+        # it never reports PASS, even if earlier densities passed.
         if best_metrics:
             results["max_scenes"] = best_metrics.num_scenes
-            results["met_target"] = True
             results["best_iteration"] = asdict(best_metrics)
+        if invalid_metrics:
+            results["status"] = STATUS_INVALID
+            results["status_reason"] = (
+                f"{invalid_metrics.num_scenes} scene(s): {invalid_metrics.status_reason}"
+            )
+        elif best_metrics:
+            results["status"] = STATUS_PASS
+            results["met_target"] = True
+            results["status_reason"] = f"max {best_metrics.num_scenes} scene(s) met the target"
+        else:
+            results["status_reason"] = "no iteration met the target"
         
         self._export_results(results)
         self._print_summary(results)
@@ -227,31 +310,44 @@ class StreamDensityBenchmark:
     # LATENCY CALCULATION LOGIC (Moved from POI to Performance Tools)
     # ========================================================================
     
-    def _collect_raw_metrics(self, since: datetime) -> Dict[str, Any]:
+    def _collect_raw_metrics(
+        self, since: datetime, steady_start: Optional[datetime] = None
+    ) -> Dict[str, Any]:
         """
         Collect raw metrics from POI's metrics files and API.
         
         POI writes:
-        - /tmp/vlm_application_metrics_*.txt (VLM metrics)
+        - <results_dir>/vlm_application_metrics_*.txt (VLM metrics)
         - Provides /api/v1/alerts endpoint
         
-        Performance Tools reads these directly.
+        Samples completed after *since* belong to this iteration. With a
+        *steady_start*, samples whose frame timestamp precedes it are kept
+        apart as start-up samples and excluded from the KPI.
         """
-        raw_metrics = {}
+        since_ms = _to_epoch_ms(since)
+        steady_ms = _to_epoch_ms(steady_start) if steady_start else None
+        raw_metrics: Dict[str, Any] = {
+            "window": {
+                "mode": self.config.latency_window,
+                "iteration_start_ms": since_ms,
+                "steady_start_ms": steady_ms,
+                "collected_at_ms": _to_epoch_ms(datetime.now(UTC)),
+            },
+        }
         
         # Read VLM metrics files (written by POI's alert_service.py)
-        vlm_data = self._read_vlm_metrics_files(since)
-        if vlm_data:
-            raw_metrics['vlm'] = vlm_data
+        raw_metrics['vlm'] = self._read_vlm_metrics_files(since_ms, steady_ms)
         
         # Read alerts API (provided by POI)
-        alerts_data = self._read_alerts_api(since)
-        if alerts_data:
-            raw_metrics['alerts'] = alerts_data
+        alerts_payload = _fetch_alerts_api()
+        raw_metrics['alerts'] = _summarise_alerts(alerts_payload, since_ms, steady_ms)
+        raw_metrics['_alerts_payload'] = alerts_payload
         
         return raw_metrics
     
-    def _read_vlm_metrics_files(self, since: datetime) -> Dict[str, Any]:
+    def _read_vlm_metrics_files(
+        self, since_ms: int, steady_ms: Optional[int] = None
+    ) -> Dict[str, Any]:
         """
         Parse VLM application metrics files.
 
@@ -260,171 +356,144 @@ class StreamDensityBenchmark:
           application=Person-of-Interest id=Camera_01-3 event=start timestamp_ms=1234567890
           application=Person-of-Interest id=Camera_01-3 event=end   timestamp_ms=1234568000
         """
-        metrics = {}
-        since_ms = int(calendar.timegm(since.timetuple()) * 1000)
-
+        files: List[str] = []
+        samples: List[Dict[str, Any]] = []
+        seen = set()
         for d in (self.config.results_dir, "/tmp"):
             if not os.path.isdir(d):
                 continue
-            try:
-                stats = _parse_vlm_metrics_dir(d, last_n_pairs=20, since_ms=since_ms)
-                for app_name, avg_ms in stats.items():
-                    metrics[f"vlm_{app_name}_avg_ms"] = avg_ms
-            except Exception as e:
-                logger.debug("Failed to parse VLM metrics from %s: %s", d, e)
-
-        if not metrics:
-            logger.warning("No VLM metrics parsed from results_dir or /tmp")
-        return metrics
-    
-    def _read_alerts_api(self, since: datetime) -> Dict[str, Any]:
-        """
-        Read alerts from POI's API and calculate latencies.
-        
-        Alert format:
-        {
-            "timestamp": "2024-01-01T12:00:00.123Z",  # Frame capture time
-            "dispatched_at": "2024-01-01T12:00:00.456Z",  # Alert dispatch time
-            "match": {"camera_id": "Camera_01-3"}
-        }
-        
-        Latency = dispatched_at - timestamp
-        """
-        import urllib.request
-        from datetime import timezone
-        
-        try:
-            req = urllib.request.Request("http://localhost:8000/api/v1/alerts?limit=200")
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                alerts = json.loads(resp.read().decode())
-        except Exception as e:
-            logger.warning("Failed to fetch alerts: %s", e)
-            return {}
-        
-        if not isinstance(alerts, list):
-            return {}
-        
-        # Group latencies by camera
-        camera_latencies = {}
-        all_latencies = []
-        
-        since_aware = since.replace(tzinfo=timezone.utc) if since.tzinfo else since
-        
-        for alert in alerts:
-            # Get camera ID
-            camera_id = alert.get("match", {}).get("camera_id") or alert.get("camera_id", "unknown")
-            
-            # Get timestamps
-            frame_ts = alert.get("timestamp", "")
-            dispatched_ts = alert.get("dispatched_at", "")
-            
-            if not frame_ts or not dispatched_ts:
-                continue
-            
-            try:
-                # Parse timestamps
-                start = datetime.fromisoformat(frame_ts.replace('Z', '+00:00'))
-                end = datetime.fromisoformat(dispatched_ts.replace('Z', '+00:00'))
-                
-                # Make timezone aware
-                if start.tzinfo is None:
-                    start = start.replace(tzinfo=timezone.utc)
-                if end.tzinfo is None:
-                    end = end.replace(tzinfo=timezone.utc)
-                
-                # Filter by since time
-                if end < since_aware:
+            for path in _find_vlm_metrics_files(d):
+                files.append(path)
+                try:
+                    pairs = _parse_vlm_metrics_file(path)
+                except OSError as e:
+                    logger.warning("Failed to read VLM metrics %s: %s", path, e)
                     continue
-                
-                # Calculate latency in milliseconds
-                latency_ms = (end - start).total_seconds() * 1000
-                
-                if latency_ms >= 0:
-                    all_latencies.append(latency_ms)
-                    if camera_id not in camera_latencies:
-                        camera_latencies[camera_id] = []
-                    camera_latencies[camera_id].append(latency_ms)
-                    
-            except (ValueError, TypeError) as e:
-                logger.debug("Failed to parse alert timestamps: %s", e)
-                continue
-        
-        result = {
-            "total_alerts": len(all_latencies),
-            "alerts_by_camera": {k: len(v) for k, v in camera_latencies.items()},
-        }
-        
-        if all_latencies:
-            result["overall_avg_ms"] = sum(all_latencies) / len(all_latencies)
-            result["overall_max_ms"] = max(all_latencies)
-            result["overall_min_ms"] = min(all_latencies)
-        
-        # Per-camera metrics
-        for camera_id, latencies in camera_latencies.items():
-            result[f"camera_{camera_id}_avg_ms"] = sum(latencies) / len(latencies)
-            result[f"camera_{camera_id}_max_ms"] = max(latencies)
-            result[f"camera_{camera_id}_alert_count"] = len(latencies)
-        
+                app = self.config.vlm_application
+                for sample in pairs:
+                    if app and sample.get("application") != app:
+                        continue
+                    key = (sample["id"], sample["start_ms"], sample["end_ms"])
+                    if key not in seen:
+                        seen.add(key)
+                        samples.append(sample)
+
+        result = _bucket_samples(samples, since_ms, steady_ms)
+        result["files"] = files
+        if not result["ids"]:
+            logger.warning("No VLM metrics samples in this iteration's window")
         return result
     
     def _calculate_latency_from_metrics(
         self, 
         raw_metrics: Dict[str, Any], 
         component_filter: Optional[str] = None,
-        metric_type: str = "avg"
-    ) -> float:
+        metric_type: str = "avg",
+        scope: str = "new_camera",
+        required_cameras: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
         """
-        Calculate representative latency from raw metrics.
-        
-        Priority:
-        1. VLM metrics for specific camera (if component_filter provided)
-        2. VLM aggregate metrics
-        3. Alerts API metrics
+        Select the KPI latency from raw metrics, honouring *metric_type*.
+
+        VLM metrics are the primary source. The alerts API is used only when
+        the VLM source has no samples in the window, and the selection
+        records which source was used and why. Camera ids match exactly.
+        In all_cameras scope every camera in *required_cameras* (cameras
+        measured in earlier iterations) must have samples.
+
+        Returns a dict with latency_ms (None when nothing valid exists),
+        source, scope, camera, sample_count, startup_sample_count,
+        per_camera and reason.
         """
-        vlm_data = raw_metrics.get('vlm', {})
-        alerts_data = raw_metrics.get('alerts', {})
-        
-        # If filtering to specific camera, look for camera-specific VLM metrics
-        if component_filter:
-            # Look for vlm_Person-of-Interest_{camera}_avg_ms
-            for key, value in vlm_data.items():
-                if component_filter in key and 'avg_ms' in key and value > 0:
-                    logger.info("Using VLM metrics for %s: %.0fms", component_filter, value)
-                    return value
-            
-            # Fallback to alerts API for specific camera
-            camera_key = f"camera_{component_filter}_{metric_type}_ms"
-            if camera_key in alerts_data and alerts_data[camera_key] > 0:
-                logger.info("Using alerts API for %s: %.0fms", component_filter, alerts_data[camera_key])
-                return alerts_data[camera_key]
-        
-        # No filter or no per-camera metrics - use aggregate
-        if 'vlm_Person-of-Interest_avg_ms' in vlm_data and vlm_data['vlm_Person-of-Interest_avg_ms'] > 0:
-            logger.info("Using aggregate VLM: %.0fms", vlm_data['vlm_Person-of-Interest_avg_ms'])
-            return vlm_data['vlm_Person-of-Interest_avg_ms']
-        
-        if metric_type == 'avg' and alerts_data.get('overall_avg_ms', 0) > 0:
-            return alerts_data['overall_avg_ms']
-        elif metric_type == 'max' and alerts_data.get('overall_max_ms', 0) > 0:
-            return alerts_data['overall_max_ms']
+        fallback_reason = ""
+        startup_by_source = {
+            source: _startup_total(raw_metrics.get(source) or {})
+            for source in ("vlm", "alerts")
+        }
+        for source in ("vlm", "alerts"):
+            data = raw_metrics.get(source) or {}
+            selection = _select_from_source(
+                source, data, component_filter, metric_type, scope, required_cameras
+            )
+            if selection is not None:
+                selection["startup_sample_count_by_source"] = startup_by_source
+                if fallback_reason:
+                    selection["reason"] = f"{fallback_reason}; {selection['reason']}"
+                logger.info(
+                    "Latency %s=%s from %s (%s)", metric_type,
+                    _fmt_ms(selection["latency_ms"]), source, selection["reason"],
+                )
+                return selection
+            if source == "vlm":
+                fallback_reason = "VLM metrics have no samples in window, fell back to alerts API"
+                logger.warning(fallback_reason)
         
         logger.warning("No valid latency metrics found")
-        return 0.0
-    
-    def _extract_detection_count(self, raw_metrics: Dict[str, Any]) -> int:
-        """Extract detection count from raw metrics"""
-        # Try to get from alerts API
-        alerts_data = raw_metrics.get('alerts', {})
-        return alerts_data.get('total_alerts', 0)
+        # Keep whatever start-up evidence exists, from the primary source
+        # that has any, so a start-up-only iteration is not reported empty.
+        evidence = next(
+            (s for s in ("vlm", "alerts") if startup_by_source[s]), "vlm"
+        )
+        reason = "no VLM or alerts samples in KPI window"
+        if any(startup_by_source.values()):
+            reason += (
+                f" (start-up samples only: vlm={startup_by_source['vlm']}, "
+                f"alerts={startup_by_source['alerts']})"
+            )
+        return {
+            "latency_ms": None, "source": "none", "scope": scope,
+            "camera": None, "sample_count": 0,
+            "startup_sample_count": startup_by_source[evidence],
+            "startup_sample_count_by_source": startup_by_source,
+            "per_camera": _per_camera(
+                raw_metrics.get(evidence) or {}, f"{metric_type}_ms"
+            ),
+            "reason": reason,
+        }
     
     def _extract_alert_count(self, raw_metrics: Dict[str, Any], component_filter: Optional[str]) -> int:
-        """Extract alert count from raw metrics"""
+        """Alerts from *component_filter* (all cameras when None) this iteration."""
         alerts_data = raw_metrics.get('alerts', {})
-        
         if component_filter:
-            return alerts_data.get(f"camera_{component_filter}_alert_count", 0)
-        
+            return alerts_data.get("alerts_by_camera", {}).get(component_filter, 0)
         return alerts_data.get('total_alerts', 0)
+    
+    def _extract_total_alert_count(self, raw_metrics: Dict[str, Any]) -> int:
+        """Alerts from every camera this iteration.
+
+        This is an alert count, not a frame/inference detection counter.
+        """
+        return raw_metrics.get('alerts', {}).get('total_alerts', 0)
+    
+    def _save_raw_evidence(self, iteration: int, raw_metrics: Dict[str, Any]) -> Optional[str]:
+        """Persist the raw application data behind this iteration's KPI.
+
+        Writes the alerts API response, every parsed latency sample, and a
+        copy of VLM metrics files that live outside results_dir. File names
+        avoid the consolidator's KPI patterns ("camera",
+        "vlm_application_metrics") so they are never parsed as KPIs.
+        """
+        import shutil
+        payload = raw_metrics.pop('_alerts_payload', None)
+        raw_dir = os.path.join(self.config.results_dir, "raw", f"iter{iteration:02d}")
+        try:
+            os.makedirs(raw_dir, exist_ok=True)
+            with open(os.path.join(raw_dir, "alerts_api.json"), "w") as fh:
+                json.dump(payload, fh, indent=2)
+            with open(os.path.join(raw_dir, "latency_samples.json"), "w") as fh:
+                json.dump({
+                    "window": raw_metrics.get("window"),
+                    "vlm": raw_metrics.get("vlm", {}).get("samples"),
+                    "alerts": raw_metrics.get("alerts", {}).get("samples"),
+                }, fh, indent=2)
+            results_root = os.path.realpath(self.config.results_dir)
+            for i, path in enumerate(raw_metrics.get("vlm", {}).get("files", [])):
+                if not os.path.realpath(path).startswith(results_root + os.sep):
+                    shutil.copy2(path, os.path.join(raw_dir, f"vlm_events_{i:02d}.log"))
+        except OSError as e:
+            logger.warning("Could not save raw evidence to %s: %s", raw_dir, e)
+            return None
+        return raw_dir
     
     # ========================================================================
     # POI Action Delegation (only for actions, NOT for metrics)
@@ -448,6 +517,30 @@ class StreamDensityBenchmark:
         
         logger.info("POI scaled to %d scenes", num_scenes)
     
+    def _expected_cameras(self, num_scenes: int) -> set:
+        """Scaled cameras running at *num_scenes*: the base camera and its clones.
+
+        POI scales by cloning one base camera (``<base>-2``, ``<base>-3``,
+        ...), named by ``benchmark_scale.py --get_new_component``. Other
+        configured cameras are not scaled and are only required once they
+        produce samples, because their video may contain no person of
+        interest at all.
+        """
+        cache = self.__dict__.setdefault("_component_names", {})
+
+        def name_for(n: int) -> Optional[str]:
+            if n not in cache:
+                cache[n] = self._get_new_component_name(n)
+            return cache[n]
+
+        clones = {
+            name for n in range(2, num_scenes + 1) if (name := name_for(n))
+        }
+        first_clone = name_for(2)
+        if first_clone and "-" in first_clone:
+            clones.add(first_clone.rsplit("-", 1)[0])
+        return clones
+
     def _get_new_component_name(self, num_scenes: int) -> Optional[str]:
         """Ask POI what component was added"""
         result = subprocess.run(
@@ -522,33 +615,6 @@ class StreamDensityBenchmark:
     # Decision Logic (in performance-tools)
     # ========================================================================
     
-    def _determine_pass_fail(
-        self, metrics: IterationMetrics, got_alert: bool, new_component: Optional[str]
-    ) -> bool:
-        """DECISION: Did this iteration meet the latency target?"""
-        if new_component:
-            if not got_alert:
-                print(f"  ✗ FAILED - No alert from {new_component}")
-                return False
-            elif metrics.latency_ms <= 0:
-                print(f"  ✓ PASSED - Alert received")
-                return True
-            elif metrics.latency_ms <= self.config.target_latency_ms:
-                print(f"  ✓ PASSED - {metrics.latency_ms:.0f}ms ≤ {self.config.target_latency_ms:.0f}ms")
-                return True
-            else:
-                print(f"  ✗ FAILED - {metrics.latency_ms:.0f}ms > {self.config.target_latency_ms:.0f}ms")
-                return False
-        else:
-            if got_alert and metrics.latency_ms <= 0:
-                print("  ✓ PASSED - Baseline alert received")
-                return True
-            if metrics.latency_ms > 0 and metrics.latency_ms <= self.config.target_latency_ms:
-                print(f"  ✓ PASSED - {metrics.latency_ms:.0f}ms ≤ {self.config.target_latency_ms:.0f}ms")
-                return True
-            print("  ✗ FAILED - Baseline did not meet alert/latency criteria")
-            return False
-    
     def _memory_safe(self) -> bool:
         """DECISION: Is memory usage safe?"""
         mem = psutil.virtual_memory()
@@ -576,17 +642,29 @@ class StreamDensityBenchmark:
         print(f"\n  Scenes:      {metrics.num_scenes}")
         if metrics.new_component != "baseline":
             print(f"  New Camera:  {metrics.new_component}")
-        print(f"  Latency:     {metrics.latency_ms:.0f}ms")
-        print(f"  Detections:  {metrics.detections}")
-        print(f"  Alerts:      {metrics.alerts}")
+        print(f"  Status:      {metrics.status} ({metrics.status_reason})")
+        print(f"  Latency:     {_fmt_ms(metrics.latency_ms)} "
+              f"[{metrics.latency_metric}, {metrics.latency_source}, {metrics.latency_scope}]")
+        print(f"  Source:      {metrics.latency_reason}")
+        print(f"  Samples:     {metrics.sample_count} "
+              f"(start-up excluded: {metrics.startup_sample_count})")
+        for cam, info in sorted(metrics.per_camera.items()):
+            print(f"    {cam:<16} n={info['count']:<4} "
+                  f"start-up={info['startup_count']:<4} {_fmt_ms(info['value_ms'])}")
+        print(f"  Alerts:      {metrics.alerts} (all cameras: {metrics.alerts_total})")
         print(f"  Memory:      {metrics.memory_percent:.1f}%")
         print(f"  CPU:         {metrics.cpu_percent:.1f}%")
+        if metrics.raw_evidence_dir:
+            print(f"  Raw data:    {metrics.raw_evidence_dir}")
     
     def _print_summary(self, results: Dict):
         print("\n" + "=" * 70)
         print("BENCHMARK RESULTS")
         print("=" * 70)
-        print(f"  Target Latency:  {self.config.target_latency_ms:.0f}ms")
+        print(f"  Status:          {results['status']} ({results['status_reason']})")
+        print(f"  Target Latency:  {self.config.target_latency_ms:.0f}ms "
+              f"({self.config.latency_metric}, {self.config.latency_window}, "
+              f"{self.config.latency_scope})")
         print(f"  Max Scenes:      {results['max_scenes']}")
         print(f"  Met Target:      {'Yes' if results['met_target'] else 'No'}")
         print("=" * 70)
@@ -600,45 +678,54 @@ class StreamDensityBenchmark:
             f"{'Scenes':<8}"
             f"{'Camera':<16}"
             f"{'Latency':<12}"
-            f"{'Detections':<12}"
+            f"{'Source':<8}"
+            f"{'Samples':<9}"
             f"{'Alerts':<8}"
             f"{'Mem %':<8}"
             f"{'CPU %':<8}"
             f"{'Status':<8}"
         )
-        print("-" * 80)
+        print("-" * 85)
         for it in iterations:
-            status = "PASS" if it.get("passed") else "FAIL"
             camera = it.get("new_component") or "baseline"
             print(
                 f"{it.get('num_scenes', 0):<8}"
                 f"{camera:<16}"
-                f"{it.get('latency_ms', 0):<12.0f}"
-                f"{it.get('detections', 0):<12}"
+                f"{_fmt_ms(it.get('latency_ms')):<12}"
+                f"{it.get('latency_source', ''):<8}"
+                f"{it.get('sample_count', 0):<9}"
                 f"{it.get('alerts', 0):<8}"
                 f"{it.get('memory_percent', 0):<8.1f}"
                 f"{it.get('cpu_percent', 0):<8.1f}"
-                f"{status:<8}"
+                f"{it.get('status', ''):<8}"
             )
-        print("=" * 80)
+        print("=" * 85)
     
     def _export_results(self, results: Dict):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         
-        json_path = os.path.join(self.config.results_dir, f"stream_density_{timestamp}.json")
+        json_path = os.path.join(self.config.results_dir, f"poi_stream_density_{timestamp}.json")
         with open(json_path, "w") as f:
             json.dump(results, f, indent=2)
         print(f"\nJSON results: {json_path}")
         
-        csv_path = os.path.join(self.config.results_dir, f"stream_density_{timestamp}.csv")
+        csv_path = os.path.join(self.config.results_dir, f"poi_stream_density_{timestamp}.csv")
         with open(csv_path, "w", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["scenes", "component", "latency_ms", "detections", "alerts", "passed"])
+            writer.writerow([
+                "scenes", "component", "status", "latency_ms", "latency_metric",
+                "latency_source", "latency_scope", "latency_camera", "sample_count",
+                "startup_sample_count", "alerts", "alerts_total", "passed",
+            ])
             for it in results['iterations']:
+                latency = it['latency_ms']
                 writer.writerow([
-                    it['num_scenes'], it['new_component'],
-                    f"{it['latency_ms']:.0f}", it['detections'],
-                    it['alerts'], it['passed']
+                    it['num_scenes'], it['new_component'], it['status'],
+                    "" if latency is None else f"{latency:.0f}",
+                    it['latency_metric'], it['latency_source'], it['latency_scope'],
+                    it['latency_camera'] or "", it['sample_count'],
+                    it['startup_sample_count'], it['alerts'], it['alerts_total'],
+                    it['passed'],
                 ])
         print(f"CSV results: {csv_path}")
 
@@ -724,62 +811,314 @@ def _save_alert_thumbnails(results_dir: str, iteration: int = 1,
     
 
 # ---------------------------------------------------------------------------
-# Pure-Python VLM metrics parser (no pandas/numpy dependency)
+# Pure-Python metrics parsing and KPI selection (no pandas/numpy dependency)
 # ---------------------------------------------------------------------------
 
-def _parse_vlm_metrics_dir(results_dir: str, last_n_pairs: int = 20,
-                            since_ms: Optional[int] = None) -> Dict[str, float]:
-    """Return per-app average latency (ms) from the most recent
-    vlm_application_metrics*.txt file in *results_dir*.
+_KV_PATTERN = re.compile(r'(\w+)=([^\s]+)')
+
+
+def _to_epoch_ms(dt: datetime) -> int:
+    """Epoch milliseconds for *dt*; naive datetimes are treated as UTC."""
+    if dt.tzinfo is None:
+        return int(calendar.timegm(dt.timetuple()) * 1000 + dt.microsecond // 1000)
+    return int(dt.timestamp() * 1000)
+
+
+def _fmt_ms(value: Optional[float]) -> str:
+    return "n/a" if value is None else f"{value:.0f}ms"
+
+
+def _find_vlm_metrics_files(results_dir: str) -> List[str]:
+    """Every vlm_application_metrics*.txt under *results_dir*, oldest first."""
+    return [
+        str(p) for p in sorted(
+            Path(results_dir).rglob("vlm_application_metrics*.txt"),
+            key=lambda p: p.stat().st_mtime,
+        )
+    ]
+
+
+def _parse_vlm_metrics_file(path: str) -> List[Dict[str, Any]]:
+    """Pair start/end events of one VLM metrics file into latency samples.
 
     Parses lines of the form:
       application=<name> id=<id> event=start|end timestamp_ms=<epoch_ms>
-    Pairs start/end events (LIFO) and returns the average of the last
-    *last_n_pairs* completed durations per app_id key.
+
+    Pairing follows file order per (application, id): the POI writes a start
+    line (frame timestamp) just before its end line, so an end closes the
+    most recent open start. Pairs are built before any time filtering, so a
+    start whose frame timestamp predates the window still pairs with its end.
     """
-    import re as _re
-    from collections import defaultdict
-    from pathlib import Path as _Path
-
-    files = sorted(
-        _Path(results_dir).rglob("vlm_application_metrics*.txt"),
-        key=lambda p: p.stat().st_mtime,
-    )
-    if not files:
-        return {}
-
-    timing: dict = defaultdict(list)
-    kv_pat = _re.compile(r'(\w+)=([^\s]+)')
-    with open(files[-1]) as fh:
+    open_starts: Dict[tuple, List[int]] = {}
+    samples: List[Dict[str, Any]] = []
+    with open(path) as fh:
         for line in fh:
             if "application=" not in line or "timestamp_ms=" not in line:
                 continue
-            data = dict(kv_pat.findall(line))
+            data = dict(_KV_PATTERN.findall(line))
             app = data.get("application", "")
             id_ = data.get("id", "")
             event = data.get("event", "")
-            ts_str = data.get("timestamp_ms", "")
-            if not (app and id_ and event in ("start", "end") and ts_str):
+            try:
+                ts = int(data.get("timestamp_ms", ""))
+            except ValueError:
                 continue
-            ts = int(ts_str)
-            if since_ms is not None and ts < since_ms:
+            if not (app and id_ and event in ("start", "end")):
                 continue
-            timing[f"{app}_{id_}"].append({"event": event, "timestamp_ms": ts})
+            stack = open_starts.setdefault((app, id_), [])
+            if event == "start":
+                stack.append(ts)
+            elif stack:
+                start = stack.pop()
+                samples.append({
+                    "application": app, "id": id_, "start_ms": start,
+                    "end_ms": ts, "latency_ms": float(ts - start),
+                })
+    return samples
 
-    result: Dict[str, float] = {}
-    for app_id, events in timing.items():
-        events.sort(key=lambda x: x["timestamp_ms"])
-        durations = []
-        stack: list = []
-        for ev in events:
-            if ev["event"] == "start":
-                stack.append(ev["timestamp_ms"])
-            elif ev["event"] == "end" and stack:
-                durations.append(ev["timestamp_ms"] - stack.pop())
-        if durations:
-            tail = durations[-last_n_pairs:]
-            result[app_id] = sum(tail) / len(tail)
+
+def _latency_stats(values: List[float]) -> Dict[str, Any]:
+    """count/avg/max/min/p50/p95 (nearest-rank) of *values*."""
+    if not values:
+        return {"count": 0}
+    ordered = sorted(values)
+
+    def pct(p: float) -> float:
+        rank = max(1, -(-len(ordered) * p // 100))
+        return ordered[int(rank) - 1]
+
+    return {
+        "count": len(ordered),
+        "avg_ms": sum(ordered) / len(ordered),
+        "max_ms": ordered[-1],
+        "min_ms": ordered[0],
+        "p50_ms": pct(50),
+        "p95_ms": pct(95),
+    }
+
+
+def _bucket_samples(
+    samples: List[Dict[str, Any]], since_ms: int, steady_ms: Optional[int]
+) -> Dict[str, Any]:
+    """Split this iteration's samples into KPI-window and start-up buckets.
+
+    A sample belongs to the iteration when it completed at or after
+    *since_ms*. With *steady_ms*, samples whose start (frame timestamp) is
+    earlier are start-up samples, reported but excluded from the KPI.
+    """
+    measured: Dict[str, List[float]] = {}
+    startup: Dict[str, List[float]] = {}
+    kept: List[Dict[str, Any]] = []
+    for sample in samples:
+        if sample["end_ms"] < since_ms or sample["latency_ms"] < 0:
+            continue
+        is_startup = steady_ms is not None and sample["start_ms"] < steady_ms
+        bucket = startup if is_startup else measured
+        bucket.setdefault(sample["id"], []).append(sample["latency_ms"])
+        kept.append({**sample, "window": "startup" if is_startup else "measured"})
+    ids = {
+        id_: {
+            "measured": _latency_stats(measured.get(id_, [])),
+            "startup": _latency_stats(startup.get(id_, [])),
+        }
+        for id_ in sorted(set(measured) | set(startup))
+    }
+    return {"ids": ids, "samples": kept}
+
+
+def _fetch_alerts_api(url: str = ALERTS_API_URL, limit: int = ALERTS_API_LIMIT) -> Optional[list]:
+    """Raw alerts list from the POI API, or None when unavailable."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(f"{url}?limit={limit}")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            alerts = json.loads(resp.read().decode())
+    except Exception as e:
+        logger.warning("Failed to fetch alerts: %s", e)
+        return None
+    if not isinstance(alerts, list):
+        logger.warning("Unexpected alerts API payload: %s", type(alerts).__name__)
+        return None
+    if len(alerts) >= limit:
+        logger.warning("Alerts API returned the %d-alert limit; older alerts may be missing", limit)
+    return alerts
+
+
+def _summarise_alerts(
+    alerts: Optional[list], since_ms: int, steady_ms: Optional[int]
+) -> Dict[str, Any]:
+    """Alert counts and latency samples (dispatched_at - frame timestamp).
+
+    Alert format:
+    {
+        "timestamp": "2024-01-01T12:00:00.123Z",  # Frame capture time
+        "dispatched_at": "2024-01-01T12:00:00.456Z",  # Alert dispatch time
+        "match": {"camera_id": "Camera_01-3"}
+    }
+    """
+    if alerts is None:
+        return {"available": False, "total_alerts": 0, "alerts_by_camera": {},
+                "ids": {}, "samples": []}
+
+    def parse_ms(value: str) -> int:
+        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return _to_epoch_ms(dt)
+
+    samples: List[Dict[str, Any]] = []
+    for alert in alerts:
+        camera_id = (alert.get("match") or {}).get("camera_id") or alert.get("camera_id", "unknown")
+        frame_ts = alert.get("timestamp", "")
+        dispatched_ts = alert.get("dispatched_at", "")
+        if not frame_ts or not dispatched_ts:
+            continue
+        try:
+            start, end = parse_ms(frame_ts), parse_ms(dispatched_ts)
+        except (ValueError, TypeError) as e:
+            logger.debug("Failed to parse alert timestamps: %s", e)
+            continue
+        samples.append({"id": camera_id, "start_ms": start, "end_ms": end,
+                        "latency_ms": float(end - start)})
+
+    result = _bucket_samples(samples, since_ms, steady_ms)
+    by_camera: Dict[str, int] = {}
+    for sample in result["samples"]:
+        by_camera[sample["id"]] = by_camera.get(sample["id"], 0) + 1
+    result.update({
+        "available": True,
+        "total_alerts": len(result["samples"]),
+        "alerts_by_camera": by_camera,
+        "truncated": len(alerts) >= ALERTS_API_LIMIT,
+    })
     return result
+
+
+def _startup_total(data: Dict[str, Any]) -> int:
+    """Start-up samples across every id of one source."""
+    return sum(v["startup"]["count"] for v in (data.get("ids") or {}).values())
+
+
+def _per_camera(data: Dict[str, Any], key: str) -> Dict[str, Dict[str, Any]]:
+    """KPI and start-up counts per camera; value_ms is None without KPI samples."""
+    return {
+        cam: {
+            "count": v["measured"]["count"],
+            "startup_count": v["startup"]["count"],
+            "value_ms": v["measured"][key] if v["measured"]["count"] else None,
+        }
+        for cam, v in (data.get("ids") or {}).items()
+        if cam != AGGREGATE_VLM_ID
+    }
+
+
+def _cameras_with_samples(raw_metrics: Dict[str, Any]) -> set:
+    """Camera ids with KPI or start-up samples in any source."""
+    return {
+        cam
+        for source in ("vlm", "alerts")
+        for cam in ((raw_metrics.get(source) or {}).get("ids") or {})
+        if cam != AGGREGATE_VLM_ID
+    }
+
+
+def _select_from_source(
+    source: str,
+    data: Dict[str, Any],
+    new_component: Optional[str],
+    metric_type: str,
+    scope: str,
+    required_cameras: Optional[Iterable[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """KPI latency from one source, or None when it has no KPI-window samples.
+
+    Returns a selection with latency_ms=None when the source has samples but
+    not for a camera the KPI requires (the new camera, or in all_cameras
+    scope any active camera in *required_cameras*); that iteration is INVALID
+    rather than silently dropping the camera or using another source.
+    """
+    key = f"{metric_type}_ms"
+    ids = data.get("ids") or {}
+    measured = {k: v["measured"] for k, v in ids.items() if v["measured"]["count"] > 0}
+    startup_count = _startup_total(data)
+    if not measured:
+        return None
+
+    cameras = {k: v for k, v in measured.items() if k != AGGREGATE_VLM_ID}
+    per_camera = _per_camera(data, key)
+    selection = {
+        "latency_ms": None, "source": source, "scope": scope, "camera": None,
+        "sample_count": 0, "startup_sample_count": startup_count,
+        "per_camera": per_camera, "reason": "",
+    }
+
+    if new_component and new_component not in cameras:
+        selection["reason"] = (
+            f"{source} has no {metric_type} samples for new camera {new_component} in window"
+        )
+        return selection
+
+    if scope == "all_cameras" and required_cameras:
+        missing = sorted(set(required_cameras) - set(cameras))
+        if missing:
+            selection["reason"] = (
+                f"{source} has no {metric_type} samples in window for active "
+                f"camera(s) {', '.join(missing)}"
+            )
+            return selection
+
+    # Every evaluated camera must have a valid statistic; a 0 ms camera
+    # must not hide behind another camera's larger worst-case value.
+    evaluated = (
+        [new_component] if scope == "new_camera" and new_component else list(cameras)
+    )
+    invalid = sorted(cam for cam in evaluated if not cameras[cam][key] > 0)
+    if invalid:
+        selection["reason"] = (
+            f"{source} has non-positive {metric_type} for camera(s) "
+            + ", ".join(f"{cam}={cameras[cam][key]}" for cam in invalid)
+        )
+        return selection
+
+    if scope == "new_camera" and new_component:
+        stats = cameras[new_component]
+        selection.update(latency_ms=stats[key], camera=new_component,
+                         sample_count=stats["count"],
+                         reason=f"{source} {metric_type} for new camera {new_component}")
+    elif cameras:
+        worst = max(cameras, key=lambda cam: cameras[cam][key])
+        selection.update(
+            latency_ms=cameras[worst][key], camera=worst,
+            sample_count=sum(v["count"] for v in cameras.values()),
+            reason=f"{source} {metric_type}, worst of {len(cameras)} camera(s): {worst}",
+        )
+    else:
+        stats = measured[AGGREGATE_VLM_ID]
+        selection.update(latency_ms=stats[key], sample_count=stats["count"],
+                         reason=f"{source} {metric_type} from aggregate id (no per-camera ids)")
+    return selection
+
+
+def _determine_status(
+    selection: Dict[str, Any],
+    got_alert: bool,
+    new_component: Optional[str],
+    target_latency_ms: float,
+) -> tuple:
+    """DECISION: PASS / FAIL / INVALID for one iteration, plus the reason.
+
+    A missing or non-positive measurement is INVALID, never PASS.
+    """
+    latency = selection.get("latency_ms")
+    if new_component and not got_alert:
+        return STATUS_FAIL, f"no alert from {new_component}"
+    if not new_component and not got_alert and latency is None:
+        return STATUS_FAIL, "no baseline alert"
+    if latency is None or selection.get("sample_count", 0) <= 0:
+        return STATUS_INVALID, f"no valid latency: {selection.get('reason', '')}"
+    if latency <= 0:
+        return STATUS_INVALID, f"non-positive latency {latency:.0f}ms"
+    if latency <= target_latency_ms:
+        return STATUS_PASS, f"{latency:.0f}ms <= {target_latency_ms:.0f}ms"
+    return STATUS_FAIL, f"{latency:.0f}ms > {target_latency_ms:.0f}ms"
 
 
 # ---------------------------------------------------------------------------
@@ -822,6 +1161,19 @@ def main():
     parser.add_argument("--scenes", type=int, default=1)
     parser.add_argument("--results_dir", default="./results")
     parser.add_argument("--resource_config", default="")
+    parser.add_argument("--latency_window", choices=["steady_state", "startup_inclusive"],
+                        default="steady_state",
+                        help="steady_state excludes samples captured before stabilisation "
+                             "ended (reported separately); startup_inclusive keeps them")
+    parser.add_argument("--measure_duration", type=int, default=120,
+                        help="Seconds to collect after stabilisation (steady_state only)")
+    parser.add_argument("--latency_scope", choices=["all_cameras", "new_camera"],
+                        default="all_cameras",
+                        help="all_cameras: target must hold for every active camera; "
+                             "new_camera: only the camera added this iteration")
+    parser.add_argument("--vlm_application", default="Person-of-Interest",
+                        help="Only VLM samples with this application= value are used "
+                             "(empty string disables the filter)")
 
     args = parser.parse_args()
 
@@ -837,6 +1189,10 @@ def main():
         single_run=args.single_run,
         single_run_scenes=args.scenes,
         results_dir=args.results_dir,
+        latency_window=args.latency_window,
+        measure_duration=args.measure_duration,
+        latency_scope=args.latency_scope,
+        vlm_application=args.vlm_application,
     )
 
     benchmark = StreamDensityBenchmark(
@@ -847,6 +1203,8 @@ def main():
     )
 
     results = benchmark.run()
+    if results["status"] == STATUS_INVALID:
+        sys.exit(2)
     sys.exit(0 if results["met_target"] else 1)
 
 

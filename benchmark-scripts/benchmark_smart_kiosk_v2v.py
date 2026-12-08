@@ -153,6 +153,7 @@ class SmartKioskV2VBenchmark:
 
     DEFAULT_RUNS = 8
     DEFAULT_WARMUP_RUNS = 1
+    DIAGNOSTICS_TIMEOUT = 180
     DEFAULT_INIT_DURATION = 30  # seconds, after health checks pass
     DEFAULT_HEALTH_TIMEOUT = 600  # seconds
 
@@ -217,7 +218,55 @@ class SmartKioskV2VBenchmark:
                 f"is {self.app_dir} the smart-kiosk-assistant dir?"
             )
 
+        # Optional application-owned failure collector. Kept in the app so
+        # it knows the app's own endpoints and services; this orchestrator
+        # only decides *when* to call it (before teardown, on failure).
+        self.diagnostics_script = os.path.join(
+            self.app_dir, "scripts", "collect_benchmark_diagnostics.py"
+        )
+        self._diagnostics_collected = False
+
         os.makedirs(self.results_dir, exist_ok=True)
+
+    def collect_failure_diagnostics(self, reason: str) -> None:
+        """Capture the live stack's state before it is torn down.
+
+        Once ``make down`` runs, the per-turn pipeline trace, the session
+        snapshots and the container logs that explain a failure are gone.
+        Delegates to the application's ``scripts/collect_benchmark_diagnostics.py``
+        and writes into ``<results_dir>/diagnostics/``. Best-effort and
+        at most once per run: a diagnostics failure never masks the
+        original error.
+
+        Args:
+            reason: Short description of why the run failed.
+        """
+        if self._diagnostics_collected:
+            return
+        self._diagnostics_collected = True
+        if not os.path.isfile(self.diagnostics_script):
+            print(
+                f"\nNo diagnostics collector at {self.diagnostics_script}; "
+                f"skipping failure diagnostics."
+            )
+            return
+        out_dir = os.path.join(self.results_dir, "diagnostics")
+        cmd = [
+            sys.executable,
+            self.diagnostics_script,
+            "--out-dir", out_dir,
+            "--reason", reason,
+        ]
+        print(f"\nCollecting failure diagnostics: $ {' '.join(cmd)}")
+        try:
+            subprocess.run(  # nosec B603
+                cmd,
+                cwd=self.app_dir,
+                env=self.configure_stack_env(),
+                timeout=self.DIAGNOSTICS_TIMEOUT,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"Warning: diagnostics collection failed: {exc}")
 
     @property
     def app_results_dir(self) -> str:
@@ -426,6 +475,7 @@ class SmartKioskV2VBenchmark:
         label: str,
         emit_vlm_metrics: bool = True,
         explicit_end_mark: bool = False,
+        session_timeout: Optional[float] = None,
     ) -> int:
         """Invoke the application's own scripted conversation benchmark.
 
@@ -451,6 +501,10 @@ class SmartKioskV2VBenchmark:
         the product, so it belongs in the measurement; the fix for an
         unstable p95 is more turns, not a shorter span.
 
+        ``session_timeout`` is the per-turn completion wait passed to the
+        child as ``--session-timeout``. None leaves the child's own default
+        (60 s) in force.
+
         ``script`` is optional: when falsy, ``--script`` is omitted entirely
         and the child script falls back to its own default conversation
         source (``Sample_data/conversation.jsonl`` in the application repo),
@@ -474,6 +528,8 @@ class SmartKioskV2VBenchmark:
             cmd.append("--emit-vlm-metrics")
         if explicit_end_mark:
             cmd.append("--explicit-end-mark")
+        if session_timeout is not None:
+            cmd += ["--session-timeout", str(session_timeout)]
 
         print(f"\n$ {' '.join(cmd)}")
         # Fixed argv: the interpreter, a path this class validated above, and
@@ -897,6 +953,9 @@ class SmartKioskV2VBenchmark:
         health_timeout: int,
         label: str,
         explicit_end_mark: bool = False,
+        session_timeout: Optional[float] = None,
+        warmup_session_timeout: Optional[float] = None,
+        allow_cross_check_mismatch: bool = False,
     ) -> Dict:
         print("\n" + "=" * 70)
         print("Smart Kiosk Voice-to-Voice Benchmark")
@@ -932,12 +991,20 @@ class SmartKioskV2VBenchmark:
                     label=f"{label}-warmup",
                     emit_vlm_metrics=False,
                     explicit_end_mark=explicit_end_mark,
+                    # The warmup absorbs first-use model compilation (SpeechT5
+                    # on iGPU: 29-72 s per new sentence), so it gets its own,
+                    # separately bounded wait. The measured run below keeps
+                    # the strict per-turn limit.
+                    session_timeout=warmup_session_timeout,
                 )
                 # The warmup exercises exactly the same path as the measured
                 # run, so a failure here is a failure of the whole run. Left
                 # unchecked it surfaces much later as a bare "No
                 # transactions", hiding the real cause.
                 if warmup_rc != 0:
+                    self.collect_failure_diagnostics(
+                        f"warmup run exited with code {warmup_rc}"
+                    )
                     raise RuntimeError(
                         f"Warmup run failed with exit code {warmup_rc}; "
                         f"not starting the measured run."
@@ -965,9 +1032,16 @@ class SmartKioskV2VBenchmark:
                 runs=runs,
                 label=label,
                 explicit_end_mark=explicit_end_mark,
+                session_timeout=session_timeout,
             )
-
+            # Stamped before any diagnostics so the window covers only the
+            # measured turns, not up to DIAGNOSTICS_TIMEOUT of collection.
             measured_run_ended_ms = int(time.time() * 1000)
+            if rc != 0:
+                self.collect_failure_diagnostics(
+                    f"measured run exited with code {rc}"
+                )
+
             # The hardware counters in ./metrics/ cover the collector's whole
             # lifetime -- image pulls, the health wait, the warmup -- so an
             # average taken over the raw files describes a mostly-idle stack
@@ -989,6 +1063,8 @@ class SmartKioskV2VBenchmark:
                 "script": script,
                 "runs": runs,
                 "warmup_runs": warmup_runs,
+                "session_timeout_s": session_timeout,
+                "warmup_session_timeout_s": warmup_session_timeout,
                 "explicit_end_mark": explicit_end_mark,
                 "stack": self.describe_stack(),
                 "benchmark_report": report,
@@ -996,10 +1072,19 @@ class SmartKioskV2VBenchmark:
                 "cross_check": self.cross_check(vlm, report),
                 "benchmark_exit_code": rc,
             }
+            # main() rejects these results even when the child exited 0
+            # (no transactions, cross-check failure); capture the evidence
+            # while the stack is still up.
+            reason = result_failure_reason(results, allow_cross_check_mismatch)
+            if reason:
+                self.collect_failure_diagnostics(reason)
 
             self.export_results(results)
             self._print_summary(results)
             return results
+        except Exception as exc:
+            self.collect_failure_diagnostics(f"{type(exc).__name__}: {exc}")
+            raise
         finally:
             self.stop_stack()
             # Pruning rewrites the log files, so it is only safe once
@@ -1224,6 +1309,51 @@ def non_negative_int(value: str) -> int:
     return number
 
 
+def positive_float(value: str) -> float:
+    """argparse type: a finite float > 0."""
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}")
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a finite number greater than 0, got {value}"
+        )
+    return number
+
+
+# A MISMATCH means the two independent measurements of the same turns
+# disagree, so the headline number is untrustworthy. "unavailable" is no
+# better: the application's report was missing or stale, so nothing checked
+# the number at all.
+CROSS_CHECK_FAILURES = {
+    "MISMATCH": (
+        "the emitted metrics disagree with the application's own report"
+    ),
+    "unavailable": (
+        "the application's report was missing or stale, so the emitted "
+        "metrics were never verified against it"
+    ),
+}
+
+
+def result_failure_reason(
+    results: Dict, allow_cross_check_mismatch: bool = False
+) -> Optional[str]:
+    """Why *results* must be rejected even with a zero child exit, or None.
+
+    Args:
+        results: The dict returned by ``SmartKioskV2VBenchmark.run``.
+        allow_cross_check_mismatch: Accept a MISMATCH/unavailable cross-check.
+    """
+    if results.get("vlm_metrics", {}).get("total_transactions", 0) == 0:
+        return "no transactions were recorded"
+    status = results.get("cross_check", {}).get("status")
+    if status in CROSS_CHECK_FAILURES and not allow_cross_check_mismatch:
+        return f"cross-check {status}: {CROSS_CHECK_FAILURES[status]}"
+    return None
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Smart Kiosk voice-to-voice latency benchmark",
@@ -1273,6 +1403,26 @@ def parse_args():
         type=non_negative_int,
         default=SmartKioskV2VBenchmark.DEFAULT_WARMUP_RUNS,
         help="Discarded warmup repetitions (default: 1)",
+    )
+    parser.add_argument(
+        "--session_timeout",
+        type=positive_float,
+        default=None,
+        help=(
+            "Per-turn completion wait for MEASURED runs, in seconds "
+            "(default: the application harness's own default, 60)"
+        ),
+    )
+    parser.add_argument(
+        "--warmup_session_timeout",
+        type=positive_float,
+        default=None,
+        help=(
+            "Per-turn completion wait for the discarded WARMUP run, in "
+            "seconds. Bounded separately so first-use model compilation "
+            "does not fail the run, without loosening the measured limit "
+            "(default: same as --session_timeout)"
+        ),
     )
     parser.add_argument(
         "--init_duration",
@@ -1389,7 +1539,14 @@ def main():
             init_duration=args.init_duration,
             health_timeout=args.health_timeout,
             explicit_end_mark=args.explicit_end_mark,
+            session_timeout=args.session_timeout,
+            warmup_session_timeout=(
+                args.warmup_session_timeout
+                if args.warmup_session_timeout is not None
+                else args.session_timeout
+            ),
             label=args.label,
+            allow_cross_check_mismatch=args.allow_cross_check_mismatch,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"\nBenchmark failed: {exc}", file=sys.stderr)
@@ -1402,22 +1559,10 @@ def main():
         )
         return 1
 
-    # A MISMATCH means the two independent measurements of the same turns
-    # disagree, so the headline number is untrustworthy. "unavailable" is
-    # no better: it means the application's report was missing or stale, so
-    # nothing checked the number at all. Exiting 0 in either case would let
-    # CI publish an unverified result, which is exactly what the
-    # cross-check exists to prevent.
+    # Exiting 0 on a failed cross-check would let CI publish an unverified
+    # result, which is exactly what the cross-check exists to prevent.
     status = results.get("cross_check", {}).get("status")
-    reasons = {
-        "MISMATCH": (
-            "the emitted metrics disagree with the application's own report"
-        ),
-        "unavailable": (
-            "the application's report was missing or stale, so the emitted "
-            "metrics were never verified against it"
-        ),
-    }
+    reasons = CROSS_CHECK_FAILURES
     if status in reasons:
         if args.allow_cross_check_mismatch:
             print(

@@ -1092,5 +1092,162 @@ class MainExitCodeTest(unittest.TestCase):
         self.assertEqual(rc, 0)
 
 
+class SessionTimeoutTest(BenchmarkTempDirTest):
+    """Warmup and measured runs get independently bounded turn waits."""
+
+    def _argv(self, **kwargs):
+        with mock.patch.object(v2v.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.make().run_benchmark_script(
+                script=None, runs=1, label="x", **kwargs
+            )
+        return run.call_args.args[0]
+
+    def test_timeout_is_forwarded_to_the_child(self):
+        argv = self._argv(session_timeout=300.0)
+        self.assertEqual(
+            argv[argv.index("--session-timeout") + 1], "300.0"
+        )
+
+    def test_no_timeout_leaves_the_child_default(self):
+        self.assertNotIn("--session-timeout", self._argv())
+
+    def test_warmup_and_measured_runs_use_their_own_timeouts(self):
+        bench = self.make(skip_stack=True)
+        calls = []
+
+        def fake_run(**kwargs):
+            calls.append((kwargs["label"], kwargs["session_timeout"]))
+            return 0
+
+        with mock.patch.object(bench, "run_benchmark_script", side_effect=fake_run), \
+                mock.patch.object(bench, "wait_for_health"), \
+                mock.patch.object(bench, "export_results"), \
+                mock.patch.object(bench, "_print_summary"):
+            results = bench.run(
+                script=None, runs=1, warmup_runs=1, init_duration=0,
+                health_timeout=1, label="lbl",
+                session_timeout=60.0, warmup_session_timeout=300.0,
+            )
+        self.assertEqual(calls, [("lbl-warmup", 300.0), ("lbl", 60.0)])
+        self.assertEqual(results["warmup_session_timeout_s"], 300.0)
+        self.assertEqual(results["session_timeout_s"], 60.0)
+
+    def test_non_finite_or_non_positive_timeouts_are_rejected(self):
+        for value in ("nan", "inf", "-inf", "0", "-5", "abc"):
+            with self.subTest(value=value):
+                with self.assertRaises(v2v.argparse.ArgumentTypeError):
+                    v2v.positive_float(value)
+        self.assertEqual(v2v.positive_float("45"), 45.0)
+
+    def test_warmup_timeout_defaults_to_measured_timeout(self):
+        with mock.patch("sys.argv", ["x", "--app_dir", self.app_dir,
+                                     "--session_timeout", "45"]), \
+                mock.patch.object(v2v.SmartKioskV2VBenchmark, "run") as run:
+            run.return_value = {}
+            v2v.main()
+        self.assertEqual(run.call_args.kwargs["warmup_session_timeout"], 45.0)
+
+
+class FailureDiagnosticsTest(BenchmarkTempDirTest):
+    """Diagnostics are captured before teardown, only on failure, once."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.app_dir, "scripts"))
+        with open(os.path.join(
+            self.app_dir, "scripts", "collect_benchmark_diagnostics.py"
+        ), "w") as f:
+            f.write("# stub\n")
+
+    def _run(self, child_rcs, transactions=8, cross_check="ok",
+             allow_mismatch=False, window=None):
+        bench = self.make()
+        order = []
+        rcs = iter(child_rcs)
+        clock = [1000.0]
+
+        def diagnostics(cmd, **_):
+            order.append(cmd)
+            clock[0] += 180  # collection takes up to DIAGNOSTICS_TIMEOUT
+
+        def record_window(start_ms, end_ms):
+            if window is not None:
+                window.append((end_ms, int(clock[0] * 1000)))
+
+        with mock.patch.object(bench, "start_stack"), \
+                mock.patch.object(bench, "wait_for_health"), \
+                mock.patch.object(bench, "stop_stack",
+                                  side_effect=lambda: order.append("stop")), \
+                mock.patch.object(bench, "run_benchmark_script",
+                                  side_effect=lambda **_: next(rcs)), \
+                mock.patch.object(bench, "prune_warmup_from_vlm_logs"), \
+                mock.patch.object(bench, "write_measured_window",
+                                  side_effect=record_window), \
+                mock.patch.object(bench, "collect_vlm_logger_metrics",
+                                  return_value={"total_transactions": transactions}), \
+                mock.patch.object(bench, "collect_benchmark_report", return_value={}), \
+                mock.patch.object(bench, "cross_check",
+                                  return_value={"status": cross_check}), \
+                mock.patch.object(bench, "describe_stack", return_value={}), \
+                mock.patch.object(bench, "export_results"), \
+                mock.patch.object(bench, "_print_summary"), \
+                mock.patch.object(v2v.time, "time", side_effect=lambda: clock[0]), \
+                mock.patch.object(v2v.subprocess, "run", side_effect=diagnostics):
+            try:
+                bench.run(script=None, runs=1, warmup_runs=1, init_duration=0,
+                          health_timeout=1, label="lbl",
+                          allow_cross_check_mismatch=allow_mismatch)
+            except RuntimeError:
+                pass
+        return order
+
+    def test_warmup_failure_collects_before_teardown_exactly_once(self):
+        order = self._run([1])
+        self.assertEqual(len(order), 2)
+        self.assertIn("--out-dir", order[0])
+        self.assertIn(os.path.join(self.results_dir, "diagnostics"), order[0])
+        self.assertEqual(order[1], "stop")
+
+    def test_measured_failure_collects_before_teardown(self):
+        order = self._run([0, 3])
+        self.assertEqual(len(order), 2)
+        self.assertIn("measured run exited with code 3", order[0])
+        self.assertEqual(order[1], "stop")
+
+    def test_success_collects_nothing(self):
+        self.assertEqual(self._run([0, 0]), ["stop"])
+
+    def test_measured_window_ends_before_diagnostics(self):
+        window = []
+        self._run([0, 3], window=window)
+        end_ms, now_ms = window[0]
+        self.assertEqual(end_ms, 1000 * 1000)
+        self.assertGreater(now_ms, end_ms)
+
+    def test_rejected_results_collect_before_teardown(self):
+        # Child exits 0, but main() would reject these results.
+        for kwargs, reason in (
+            ({"transactions": 0}, "no transactions"),
+            ({"cross_check": "MISMATCH"}, "cross-check MISMATCH"),
+            ({"cross_check": "unavailable"}, "cross-check unavailable"),
+        ):
+            with self.subTest(reason=reason):
+                order = self._run([0, 0], **kwargs)
+                self.assertEqual(len(order), 2)
+                self.assertTrue(any(reason in arg for arg in order[0]))
+                self.assertEqual(order[1], "stop")
+
+    def test_allowed_mismatch_collects_nothing(self):
+        self.assertEqual(
+            self._run([0, 0], cross_check="MISMATCH", allow_mismatch=True),
+            ["stop"],
+        )
+
+    def test_missing_collector_is_skipped(self):
+        os.remove(self.make().diagnostics_script)
+        self.assertEqual(self._run([1]), ["stop"])
+
+
 if __name__ == "__main__":
     unittest.main()

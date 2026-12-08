@@ -246,7 +246,10 @@ and **exits non-zero**, so CI cannot publish a headline number produced by a
 broken emit path. A cross-check of `unavailable` -- the application's report
 was missing or written before the measured run started -- fails the run for
 the same reason: nothing verified the number. Pass
-`--allow_cross_check_mismatch` to downgrade both to warnings.
+`--allow_cross_check_mismatch` to downgrade both to warnings. Whenever a run
+will be rejected (a non-zero child exit, zero transactions, or a failing
+cross-check), diagnostics are collected into `<results_dir>/diagnostics/`
+before the stack is torn down.
 
 Staleness is judged by the report file's modification time rather than its
 `finished_at` field, so a timestamp written without a UTC offset cannot make a
