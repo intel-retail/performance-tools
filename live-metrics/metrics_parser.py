@@ -22,6 +22,7 @@ import math
 import os
 import shutil
 import subprocess
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -38,6 +39,10 @@ except (TypeError, ValueError):
 
 # pcm.csv grows for as long as PCM runs; 64 KB holds well over 60 one-second rows.
 _PCM_TAIL_BYTES = 64 * 1024
+
+# inference-metrics rewrites each snapshot every second; older means the service stopped.
+_INFERENCE_STALE_SECONDS = 15
+_INFERENCE_MAX_JSON_BYTES = 1024 * 1024
 
 
 def _results_dir() -> Path:
@@ -324,6 +329,36 @@ def build_mem_bandwidth_series() -> List[List]:
     return series
 
 
+def build_inference_stats() -> List[Dict[str, Any]]:
+    """
+    Per-model inference latency, read from the inference_*.json snapshots
+    that services write into RESULTS_DIR through the inference-metrics
+    library (see inference-metrics/). Each entry is that library's snapshot:
+    workload, model, device, status ("active" / "idle"), count, last, avg,
+    p50, p95, p99, throughput_per_s and per-second "samples". A snapshot not
+    refreshed for _INFERENCE_STALE_SECONDS is reported as
+    status "unavailable" without numbers. Returns [] if no service publishes.
+    """
+    stats: List[Dict[str, Any]] = []
+    now = time.time()
+    for path in sorted(glob.glob(str(_results_dir() / "inference_*.json"))):
+        try:
+            if os.path.getsize(path) > _INFERENCE_MAX_JSON_BYTES:
+                continue
+            stale = now - os.path.getmtime(path) > _INFERENCE_STALE_SECONDS
+            with open(path) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if stale:
+            data = {k: data.get(k) for k in ("workload", "model", "device", "batch_size")}
+            data["status"] = "unavailable"
+        stats.append(data)
+    return stats
+
+
 def parse_memory_usage() -> Optional[Dict[str, Any]]:
     """Return a single latest memory snapshot (for GET /memory)."""
     series = build_memory_series()
@@ -441,4 +476,5 @@ def build_metrics_payload(window: int = 60) -> Dict[str, Any]:
         "memory": tail(build_memory_series(), window),
         "power": tail(build_power_series(), window),
         "mem_bandwidth": tail(build_mem_bandwidth_series(), window),
+        "inference": build_inference_stats(),
     }

@@ -48,7 +48,7 @@ directly on the host once the container is up — no port publishing needed.
 | Method & path | Returns |
 |---|---|
 | `GET /health` | `{"status": "ok"}` |
-| `GET /metrics` | `{"cpu_utilization": [...], "gpu_utilization": [...], "npu_utilization": [...], "memory": [...], "power": [...], "mem_bandwidth": [...]}` |
+| `GET /metrics` | `{"cpu_utilization": [...], "gpu_utilization": [...], "npu_utilization": [...], "memory": [...], "power": [...], "mem_bandwidth": [...], "inference": [...]}` |
 | `GET /platform-info` | `{"Processor": "...", "iGPU": "...", "NPU": "...", "Memory": "...", "Storage": "..."}` |
 | `GET /memory` | Latest single memory snapshot |
 | `GET /device-config` | `{}` unless `DEVICE_CONFIG_PATH` is set (see above) |
@@ -58,3 +58,59 @@ the per-socket `READ` / `WRITE` columns of `pcm.csv` (Intel PCM, 1 s samples, su
 sockets). The general `pcm` collector runs on every CPU, so this works on client parts
 (e.g. Core Ultra, where CPU, iGPU and NPU share DRAM) as well as Xeon. It is `[]` when
 PCM has no memory-controller access.
+
+## Per-model inference latency
+
+`inference` in `GET /metrics` lists one entry per model that a service runs in-process. The
+collectors cannot see inside a service, so the service reports its own latency through the
+small `inference-metrics` library (`inference-metrics/` in this repository, standard library
+only).
+
+1. Install the library in the service image:
+
+   ```bash
+   pip install "git+https://github.com/intel-retail/performance-tools@main#subdirectory=inference-metrics"
+   ```
+
+2. Wrap the compiled model once. Every call to it is then timed:
+
+   ```python
+   from inference_metrics import instrument
+
+   compiled = instrument(core.compile_model(model, "GPU"), workload="my-service")
+   result = compiled(inputs)
+   ```
+
+   `instrument()` also takes `model=` (default: the model's friendly name), `device=`
+   (default: OpenVINO's `EXECUTION_DEVICES`, e.g. `GPU.0`) and `batch_size=` (adds per-frame
+   numbers). It works with any callable, not only OpenVINO. Use a different `workload` or
+   `model` for each model; two processes must not share the same pair.
+
+3. Mount the collector's results directory into the service and point the library at it:
+
+   ```yaml
+   environment:
+     - INFERENCE_METRICS_DIR=/metrics
+   volumes:
+     - ./results:/metrics      # the same host folder the collector mounts as RESULTS_DIR
+   ```
+
+The library keeps the last 60 s of samples (the first 3 calls are skipped as warm-up) and
+rewrites `inference_<workload>__<model>.json` in that directory once per second. Without
+`INFERENCE_METRICS_DIR` it writes nothing, and `inference_metrics.snapshot_all()` still returns
+the same data in-process.
+
+Each entry in `inference`:
+
+```json
+{
+  "workload": "rppg", "model": "mtts_can", "device": "GPU.0", "batch_size": 10,
+  "unit": "ms", "window_s": 60.0, "status": "active", "count": 58,
+  "last": 3.5, "avg": 4.4, "p50": 4.1, "p95": 8.0, "p99": 9.2, "throughput_per_s": 0.97,
+  "samples": [["2026-12-08T10:15:01+00:00", 3.8], ["2026-12-08T10:15:02+00:00", 3.5]],
+  "per_frame_avg": 0.44, "per_frame_p95": 0.8
+}
+```
+
+`status` is `active`, `idle` (no inference in the last 60 s) or `unavailable` (the snapshot
+was not refreshed for 15 s, so the service has stopped). `samples` are per-second averages.

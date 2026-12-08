@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inference-metrics"
+version = "0.1.0"
+description = "Per-model inference latency for live-metrics: wrap a compiled model, get rolling stats in GET /metrics."
+requires-python = ">=3.8"
+license = { text = "Apache-2.0" }
+
+[tool.setuptools]
+packages = ["inference_metrics"]
