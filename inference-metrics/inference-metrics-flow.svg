@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="790" viewBox="0 0 1200 790" role="img" aria-labelledby="title desc">
+  <title id="title">Inference metrics end-to-end flow</title>
+  <desc id="desc">The model service compiles and wraps a model. Each prediction calls the wrapper, which times the compiled model and returns its result. Statistics are published to a shared JSON file, read by the metrics collector, and sent through an application backend to the UI.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#526477"/>
+    </marker>
+    <style>
+      .heading { font: 700 25px sans-serif; fill: #102b46; }
+      .subheading { font: 15px sans-serif; fill: #536779; }
+      .group-label { font: 700 15px sans-serif; fill: #22527c; }
+      .name { font: 700 16px sans-serif; fill: #142c42; }
+      .detail { font: 13px sans-serif; fill: #465e70; }
+      .code { font: 13px monospace; fill: #22527c; }
+      .line { fill: none; stroke: #526477; stroke-width: 2; marker-end: url(#arrow); }
+      .label { font: 12px sans-serif; fill: #526477; }
+      .box { fill: #fff; stroke: #cbd9e3; stroke-width: 1.5; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="790" fill="#f7fafc"/>
+  <text x="40" y="46" class="heading">Inference metrics: end-to-end flow</text>
+  <text x="40" y="70" class="subheading">Example: an AI-ECG service reporting model latency to a dashboard</text>
+
+  <rect x="30" y="95" width="1140" height="458" rx="8" fill="#eaf4fb" stroke="#b6d4e8"/>
+  <text x="52" y="123" class="group-label">MODEL SERVICE PROCESS</text>
+
+  <text x="52" y="157" class="group-label">STARTUP</text>
+  <rect x="52" y="174" width="278" height="93" rx="6" class="box"/>
+  <text x="70" y="201" class="name">1. Compile the model</text>
+  <text x="70" y="225" class="code">core.compile_model(...)</text>
+  <text x="70" y="247" class="detail">OpenVINO prepares it for CPU / GPU / NPU</text>
+  <path d="M 330 220 H 371" class="line"/>
+  <rect x="374" y="174" width="309" height="93" rx="6" class="box"/>
+  <text x="392" y="201" class="name">2. Wrap and register</text>
+  <text x="392" y="225" class="code">instrument(compiled_model, ...)</text>
+  <text x="392" y="247" class="detail">Creates a wrapper and per-model stats</text>
+  <path d="M 683 220 H 724" class="line"/>
+  <rect x="727" y="174" width="419" height="93" rx="6" class="box"/>
+  <text x="745" y="201" class="name">3. Start publisher thread</text>
+  <text x="745" y="225" class="detail">One background thread per service process</text>
+  <text x="745" y="247" class="detail">Only when INFERENCE_METRICS_DIR is set</text>
+
+  <text x="52" y="306" class="group-label">EACH PREDICTION</text>
+  <rect x="52" y="324" width="230" height="110" rx="6" class="box"/>
+  <text x="70" y="352" class="name">4. Service calls wrapper</text>
+  <text x="70" y="377" class="code">self.compiled(input)</text>
+  <text x="70" y="401" class="detail">Python invokes __call__()</text>
+  <path d="M 282 379 H 322" class="line"/>
+  <rect x="325" y="324" width="274" height="110" rx="6" class="box"/>
+  <text x="343" y="352" class="name">5. Wrapper times the call</text>
+  <text x="343" y="377" class="detail">Start timer -&gt; call real model</text>
+  <text x="343" y="401" class="detail">Stop timer -&gt; return model output</text>
+  <path d="M 599 379 H 639" class="line"/>
+  <rect x="642" y="324" width="268" height="110" rx="6" class="box"/>
+  <text x="660" y="352" class="name">6. Store latency samples</text>
+  <text x="660" y="377" class="detail">Rolling window: up to 60 seconds</text>
+  <text x="660" y="401" class="detail">First 3 successful calls: warm-up</text>
+  <path d="M 910 379 H 950" class="line"/>
+  <rect x="953" y="324" width="193" height="110" rx="6" class="box"/>
+  <text x="971" y="352" class="name">7. Snapshot</text>
+  <text x="971" y="377" class="detail">Publisher calculates</text>
+  <text x="971" y="401" class="detail">last, p50, p95, etc.</text>
+  <path d="M 936 267 V 290 H 1050 V 320" class="line"/>
+  <path d="M 462 434 V 472 H 167 V 438" class="line"/>
+  <text x="227" y="493" class="label">Original prediction returned to service</text>
+
+  <path d="M 1050 434 V 567 H 191 V 606" class="line"/>
+  <text x="758" y="561" class="label">Publisher writes a snapshot approximately every second</text>
+
+  <rect x="52" y="610" width="275" height="105" rx="6" fill="#fff" stroke="#8abf9e" stroke-width="1.5"/>
+  <text x="70" y="637" class="name">8. Shared JSON file</text>
+  <text x="70" y="661" class="code">inference_*.json</text>
+  <text x="70" y="685" class="detail">Written by service; read by collector</text>
+  <path d="M 327 662 H 367" class="line"/>
+  <rect x="370" y="610" width="273" height="105" rx="6" fill="#fff" stroke="#8abf9e" stroke-width="1.5"/>
+  <text x="388" y="637" class="name">9. Metrics collector</text>
+  <text x="388" y="661" class="code">GET /metrics</text>
+  <text x="388" y="685" class="detail">Adds snapshots to inference list</text>
+  <path d="M 643 662 H 683" class="line"/>
+  <rect x="686" y="610" width="202" height="105" rx="6" class="box"/>
+  <text x="704" y="637" class="name">10. App backend</text>
+  <text x="704" y="661" class="detail">Forwards metrics</text>
+  <text x="704" y="685" class="detail">MMPM: aggregator</text>
+  <path d="M 888 662 H 928" class="line"/>
+  <rect x="931" y="610" width="215" height="105" rx="6" class="box"/>
+  <text x="949" y="637" class="name">11. Dashboard</text>
+  <text x="949" y="661" class="detail">Polls application API</text>
+  <text x="949" y="685" class="detail">Displays model latency</text>
+  <text x="52" y="759" class="subheading">The library writes files; the collector provides the REST API. Async infer requests are not intercepted.</text>
+</svg>

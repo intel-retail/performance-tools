@@ -6,13 +6,62 @@ It works with OpenVINO `CompiledModel` objects and other callable model objects.
 
 ## How It Works
 
-1. Wrap a compiled model with `instrument(model, workload=...)`.
-2. The wrapper measures each direct model call with `time.perf_counter()` and records its duration. It does not time preprocessing or postprocessing.
-3. The package keeps a rolling 60-second window per `(workload, model)`. It skips the first three calls as warm-up and calculates last, average, p50, p95, p99 and throughput statistics. For batches, it also provides per-frame latency.
-4. If `INFERENCE_METRICS_DIR` is set, a daemon thread in the service writes one JSON snapshot per registered model every second. It writes to a temporary file and atomically renames it to avoid exposing a partially written snapshot.
-5. The live-metrics collector reads `inference_*.json` from its `RESULTS_DIR` and returns them in the `inference` field of `GET /metrics`. A snapshot not refreshed for 15 seconds is reported as `unavailable`.
+![End-to-end inference metrics flow](inference-metrics-flow.svg)
 
-The library does not expose a REST endpoint or send network requests. The model service writes snapshots to a shared results directory; the collector exposes the data through its existing HTTP API.
+### 1. Prepare and wrap the model
+
+When a service starts, it loads the model and asks OpenVINO to compile it for a device, such as a CPU, GPU or NPU. The resulting compiled model is ready to run inference.
+
+The service passes that compiled model to `instrument()`:
+
+```python
+compiled_model = core.compile_model(ov_model, device)
+self.compiled = instrument(
+  compiled_model,
+  workload="ai-ecg",
+  model="hubert_ecg_small_fp16",
+)
+```
+
+`instrument()` registers statistics under the `(workload, model)` pair and returns an `InstrumentedModel` wrapper. Think of the wrapper as a stopwatch placed around the real model. It holds the compiled model; it does not change it.
+
+### 2. Call the model through the wrapper
+
+The service calls the wrapper just as it would call the original model:
+
+```python
+outputs = self.compiled([input_tensor])
+```
+
+In Python, calling an object with parentheses runs its `__call__` method. Here, `self.compiled` is the wrapper, so the call runs `InstrumentedModel.__call__()` in `wrapper.py`. Its essential steps are:
+
+```python
+start = time.perf_counter()
+result = self._compiled_model(*args, **kwargs)
+self._stats.record((time.perf_counter() - start) * 1000.0)
+return result
+```
+
+The wrapper starts the timer, calls the real compiled model with the same input, records the elapsed milliseconds, and returns the model's original result. For example, if the call takes 15 ms, it records a sample of 15 ms. Preprocessing and postprocessing outside the model call are not included. If the model raises an exception, the exception propagates and no timing sample is recorded.
+
+The wrapper also forwards attribute access to the real model. For example, `self.compiled.output(0)` calls the compiled model's `output(0)` method.
+
+### 3. Keep and publish statistics
+
+`InferenceStats` in `stats.py` keeps samples for each `(workload, model)` in a bounded rolling 60-second window. The first three successful calls are skipped as warm-up. Snapshots include the last value, average, p50, p95, p99, calls per second and per-second averages. For a batch, per-frame values are estimates calculated by dividing the batch latency by the configured batch size.
+
+If `INFERENCE_METRICS_DIR` is set, the first registered model starts a background publisher thread in that service process. About once per second, the thread snapshots all registered models and writes one JSON file per model. It writes a temporary file and atomically renames it so the collector does not read a partially written snapshot.
+
+### 4. Collector and UI
+
+The model service and collector mount the same host directory, as shown in [Publish to the Collector](#publish-to-the-collector). The collector reads `inference_*.json` from its `RESULTS_DIR` and includes the snapshots in the `inference` field of its existing `GET /metrics` response. A snapshot not refreshed for 15 seconds is reported as `unavailable`. An application can read that API and display the results in its UI.
+
+```text
+Service calls wrapper -> wrapper times real model -> stats stored in memory
+  -> publisher thread writes JSON -> collector GET /metrics -> application UI
+```
+
+The library itself does not expose a REST endpoint or send network requests. It measures direct calls through the wrapper; calls made using `create_infer_request()` or `AsyncInferQueue` are not intercepted.
 
 ## Install
 
