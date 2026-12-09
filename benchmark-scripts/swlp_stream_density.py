@@ -133,11 +133,25 @@ class StreamDensityResult:
 # ---------------------------------------------------------------------------
 
 def _zone_config_path(app_dir: str) -> Path:
-    return Path(app_dir) / "configs" / "zone_config.json"
+    """Resolve zone_config.json exactly like storewide-loss-prevention scenescape/scripts/zone-config.sh."""
+    app = Path(app_dir).resolve()
+    override = os.environ.get("ZONE_CONFIG", "").strip()
+    if override:
+        path = Path(override)
+        return path if path.is_absolute() else app / path
+    if (app / "configs" / "usecase").is_dir():
+        use_case = os.environ.get("USE_CASE", "retail").strip().lower() or "retail"
+        return app / "configs" / "usecase" / use_case / "zone_config.json"
+    return app / "configs" / "zone_config.json"
 
 
 def _read_zone_config(app_dir: str) -> dict:
     p = _zone_config_path(app_dir)
+    if not p.is_file():
+        raise SystemExit(
+            f"ERROR: zone_config.json not found at {p}. Run 'make gen-zone-config USE_CASE=<use case>' "
+            "or set ZONE_CONFIG; the legacy configs/zone_config.json is not used as a fallback."
+        )
     with open(p) as f:
         return json.load(f)
 
@@ -163,11 +177,13 @@ def _set_stream_density(app_dir: str, density: int) -> None:
 # Helpers – docker compose
 # ---------------------------------------------------------------------------
 
-def _wait_for_ovms_ready(timeout: int = 180, poll_interval: int = 5) -> None:
+def _wait_for_ovms_ready(timeout: int = 180, poll_interval: int = 5) -> bool:
     """Block until OVMS reports all models ready via its health endpoint."""
     import urllib.request
     import urllib.error
-    url = "http://localhost:9000/v2/health/ready"
+    # Host-side REST port from the app compose file; port 9000 belongs to the SAD MCP service.
+    port = os.environ.get("OVMS_REST_PORT", "").strip() or "8003"
+    url = f"http://localhost:{port}/v2/health/ready"
     deadline = time.monotonic() + timeout
     logger.info("Polling OVMS readiness at %s (timeout %ds) …", url, timeout)
     while time.monotonic() < deadline:
@@ -175,11 +191,12 @@ def _wait_for_ovms_ready(timeout: int = 180, poll_interval: int = 5) -> None:
             with urllib.request.urlopen(url, timeout=3) as resp:
                 if resp.status == 200:
                     logger.info("OVMS is ready")
-                    return
+                    return True
         except Exception:
             pass
         time.sleep(poll_interval)
-    logger.warning("OVMS did not become ready after %ds — continuing anyway", timeout)
+    logger.error("OVMS did not become ready after %ds", timeout)
+    return False
 
 
 def _compose_cmd(app_dir: str) -> str:
@@ -278,11 +295,14 @@ def _delete_cloned_scenes(app_dir: str, num_scenes: int) -> None:
     except Exception:
         return
 
-    # Delete cloned scenes (those with -N suffix in name)
+    # Delete cloned scenes ("<base scene>-N"), never unrelated scenes.
+    base = _read_base_config(app_dir)
+    clone_scene_re = _re.compile(rf"^{_re.escape(base['scene_name'])}-\d+$", _re.IGNORECASE)
+    clone_camera_re = _re.compile(rf"^{_re.escape(base['camera_name'])}-\d+$")
     for scene in scenes:
         name = scene.get("name", "")
         uid = scene.get("uid", "")
-        if _re.search(r'-\d+$', name):
+        if clone_scene_re.match(name):
             logger.info("Deleting cloned scene: %s (%s)", name, uid)
             req = urllib.request.Request(
                 f"{base_url}/scene/{uid}",
@@ -304,7 +324,7 @@ def _delete_cloned_scenes(app_dir: str, num_scenes: int) -> None:
     for cam in cameras:
         cam_name = cam.get("name", "")
         cam_id = cam.get("uid", cam.get("id", cam.get("sensor_id", "")))
-        if _re.search(r'-\d+$', cam_name) and cam_id:
+        if clone_camera_re.match(cam_name) and cam_id:
             logger.info("Deleting orphaned camera: %s (%s)", cam_name, cam_id)
             req = urllib.request.Request(
                 f"{base_url}/camera/{cam_id}",
@@ -323,14 +343,25 @@ def _read_base_config(app_dir: str) -> dict:
     """Read base camera/scene/video config from zone_config.json."""
     cfg = _read_zone_config(app_dir)
     scenes = cfg.get("scenes", [])
-    if scenes:
+    cameras = cfg.get("cameras", [])
+    if cameras and isinstance(cameras[0], dict):
+        camera = cameras[0].get("name", "")
+        video = cameras[0].get("video", "")
+        scene_name = cfg.get("scene_name", "")
+    elif scenes:
         s = scenes[0]
         camera = (s.get("cameras") or [s.get("camera_name", "lp-camera1")])[0]
         video = s.get("video_file", "lp-camera1.mp4")
+        scene_name = s.get("scene_name", "")
     else:
         camera = cfg.get("camera_name", "lp-camera1")
         video = cfg.get("video_file", "lp-camera1.mp4")
-    return {"camera_name": camera, "video_file": video}
+        scene_name = cfg.get("scene_name", "")
+    if not camera or not video or not scene_name:
+        raise SystemExit(
+            f"ERROR: {_zone_config_path(app_dir)} needs scene_name and a first camera with name and video"
+        )
+    return {"camera_name": camera, "video_file": video, "scene_name": scene_name}
 
 
 def _generate_cameras_override(app_dir: str, num_scenes: int) -> None:
@@ -468,21 +499,22 @@ def _generate_dlstreamer_config(app_dir: str, num_scenes: int) -> None:
 
 def _reinit_env(app_dir: str) -> None:
     """
-    Re-run init.sh to regenerate .env with the updated STREAM_DENSITY.
-    This ensures scene-import picks up the new density value.
+    Re-run init.sh against the same zone_config.json this helper edits, so .env
+    (including STREAM_DENSITY for scene-import) matches the requested density.
     """
     init_script = Path(app_dir) / ".." / "scenescape" / "scripts" / "init.sh"
     if not init_script.exists():
-        logger.warning("init.sh not found at %s — skipping .env regeneration", init_script)
-        return
+        raise RuntimeError(f"init.sh not found at {init_script}")
 
+    zone_config = _zone_config_path(app_dir)
+    density = int(_read_zone_config(app_dir).get("stream_density") or 1)
+    env = {**os.environ, "ZONE_CONFIG": str(zone_config), "STREAM_DENSITY": str(density)}
     cmd = f"bash {shlex.quote(str(init_script))} {shlex.quote(app_dir)}"
-    logger.info("Re-running init.sh to update .env …")
-    result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    logger.info("Re-running init.sh with ZONE_CONFIG=%s STREAM_DENSITY=%d …", zone_config, density)
+    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, env=env)
     if result.returncode != 0:
-        logger.warning("init.sh returned non-zero:\n%s", result.stderr[-500:])
-    else:
-        logger.info("init.sh completed — .env updated")
+        raise RuntimeError(f"init.sh failed (exit {result.returncode}):\n{result.stderr[-500:]}")
+    logger.info("init.sh completed — .env updated")
 
 
 def _wait_for_web_healthy(timeout: int = 300) -> None:
@@ -534,8 +566,12 @@ def _scale_pipeline_services(app_dir: str, num_scenes: int, wait: int = 90) -> N
     # SceneScape's ImportScene.extractZip() doesn't find stale JSON files
     # from previous iterations (it uses exist_ok=True without clearing).
     logger.info("Cleaning stale scene-import extract dirs in web container …")
-    _run_cmd("docker exec storewide-lp-web-1 bash -c "
-             "'rm -rf /workspace/media/storewide-loss-prevention-[0-9]*'")
+    clone_prefix = _read_base_config(app_dir)["scene_name"].replace(" ", "-").lower()
+    if re.fullmatch(r"[a-z0-9._-]+", clone_prefix):
+        _run_cmd("docker exec storewide-lp-web-1 bash -c "
+                 f"'rm -rf /workspace/media/{clone_prefix}-[0-9]*'")
+    else:
+        logger.warning("Skipping extract-dir cleanup: unexpected scene name prefix %r", clone_prefix)
 
     # Also delete previously-cloned scenes from SceneScape DB via REST API
     # so re-import succeeds (scenes with duplicate names are rejected).
@@ -827,7 +863,8 @@ class SADStreamDensity:
             if iteration == 1:
                 logger.info("Restarting behavioral-analysis and ovms-vlm for clean memory baseline …")
                 _docker_compose(self.app_dir, "restart ovms-vlm")
-                _wait_for_ovms_ready()
+                if not _wait_for_ovms_ready():
+                    raise RuntimeError("OVMS is not ready; refusing to record measurements")
                 _docker_compose(self.app_dir, "restart behavioral-analysis")
                 logger.info("Waiting 30s for BA to initialise …")
                 time.sleep(30)
@@ -1072,9 +1109,14 @@ def cmd_clean(args) -> None:
     if bak.exists():
         shutil.copy2(bak, _zone_config_path(app_dir))
         bak.unlink()
-        logger.info("Restored zone_config.json from backup")
+        logger.info("Restored %s from backup", _zone_config_path(app_dir))
     else:
-        _set_stream_density(app_dir, 1)
+        # No backup means nothing was scaled; never create one here or touch an unscaled file.
+        cfg = _read_zone_config(app_dir)
+        if cfg.get("stream_density", 1) != 1:
+            cfg["stream_density"] = 1
+            _zone_config_path(app_dir).write_text(json.dumps(cfg, indent=2))
+            logger.info("Reset stream_density to 1 in %s", _zone_config_path(app_dir))
     # Remove cameras override
     _clean_cameras_override(app_dir)
     # Re-run init to render single-pipeline config

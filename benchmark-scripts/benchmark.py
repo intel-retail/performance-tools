@@ -13,7 +13,9 @@ import traceback
 import csv
 import json
 import stream_density
+from compare_stream_density import capture_run, finish_run
 from device_validation import validate_target_device, resolve_target_device_default
+from windows_metrics import collector as windows_collector
 
 
 def parse_args(print=False):
@@ -139,6 +141,8 @@ def docker_compose_containers(command, compose_files=[], compose_pre_args="",
         returncode: Popen return code
     '''
     try:
+        if env_vars.get('WSL2', '').lower() == 'true' and command in ('down', 'stop'):
+            windows_collector.stop()
         files = " -f ".join(compose_files)
         compose_string = ("docker compose %s -f %s %s %s" %
                           (compose_pre_args, files, command,
@@ -151,6 +155,8 @@ def docker_compose_containers(command, compose_files=[], compose_pre_args="",
                              env=env_vars)  # nosec B404, B603
         stdout, stderr = p.communicate()
 
+        if env_vars.get('WSL2', '').lower() == 'true' and command == 'up' and p.returncode == 0:
+            windows_collector.start(env_vars)
         if p.returncode and stderr:
             print("Error bringing %s the compose files: %s" %
                   (command, stderr))
@@ -162,28 +168,15 @@ def docker_compose_containers(command, compose_files=[], compose_pre_args="",
 
 
 def print_stream_density_result(status, num_pipelines, streams_sustained,
-                                results_dir):
+                                results_dir, limit_note=None):
     if status == stream_density.STATUS_PASS:
         print("Result: Pass")
         print(
             f"Stream density completed: use case density {num_pipelines} lanes, "
             f"stream density {streams_sustained} streams. "
             f"For the detailed report, see {results_dir}/stream_density.log")
-    elif status == stream_density.STATUS_INCONCLUSIVE:
-        print("Result: Inconclusive")
-        print(
-            f"Measurement intervals did not collect "
-            f"{stream_density.MIN_SAMPLES_PER_STREAM} samples from every "
-            f"pipeline log, so they were not used for a pass/fail decision.")
-        if num_pipelines:
-            print(
-                f"Last passing density: use case density {num_pipelines} lanes, "
-                f"stream density {streams_sustained} streams, not confirmed by "
-                f"the run acceptance criterion.")
-        else:
-            print("No measurement interval had passed.")
-        print(
-            f"Per-log sample counts are in {results_dir}/stream_density.log")
+        if limit_note:
+            print(f"Note: {limit_note}.")
     else:
         print("Result: Fail")
         print(
@@ -244,12 +237,14 @@ def main():
         benchmark_compose = os.path.abspath(os.path.join(
             os.curdir, '..', 'docker', 'docker-compose.yaml'))
     
-    # Replace the hardcoded compose file addition
-    compose_files.append(benchmark_compose)
+    if os.environ.get('WSL2', '').lower() != 'true':
+        compose_files.append(benchmark_compose)
 
     env_vars = os.environ.copy()
     env_vars["log_dir"] = results_dir
     env_vars["RESULTS_DIR"] = results_dir
+    if env_vars.get('WSL2', '').lower() == 'true':
+        env_vars["INIT_DURATION"] = str(my_args.init_duration)
     env_vars["DEVICE"] = my_args.target_device
     retail_use_case_root = os.path.abspath(my_args.retail_use_case_root)
     env_vars["RETAIL_USE_CASE_ROOT"] = retail_use_case_root
@@ -258,6 +253,25 @@ def main():
     env_vars["INIT_DURATION"] = str(my_args.init_duration)
     if my_args.density_increment:
         env_vars["PIPELINE_INC"] = str(my_args.density_increment)
+    run_metadata = None
+    if target_fps_list:
+        settings = {
+            "target_fps": my_args.target_fps,
+            "container_names": container_names_list,
+            "init_duration": my_args.init_duration,
+            "measurement_window_seconds": my_args.measurement_window_seconds,
+            "density_increment": my_args.density_increment,
+            "environment": {key: env_vars[key] for key in (
+                "TARGET_FPS", "CONSECUTIVE_PASS_WINDOWS", "CONSECUTIVE_FAIL_WINDOWS",
+                "PASS_TOLERANCE_RATIO", "BATCH_SIZE_DETECT", "BATCH_SIZE_CLASSIFY",
+                "INFERENCE_INTERVAL", "STREAM_LOOP", "ROI_COORDINATES",
+                "DETECTION_THRESHOLD", "THRESHOLD") if key in env_vars},
+        }
+        try:
+            run_metadata = capture_run(results_dir, retail_use_case_root, env_vars, settings)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"WARNING: Cannot capture comparison metadata: {error}. "
+                  "This run will not be available to the comparison report.")
     if len(target_fps_list) > 1 and container_names_list:
         # stream density for multiple target FPS values and containers
         print('starting stream density for multiple running pipelines...')
@@ -266,9 +280,11 @@ def main():
                                                     container_names_list,
                                                     explicit_target_fps)
         for result in results:
-            target_fps, container_name, num_pipelines, status, streams_sustained = result
+            (target_fps, container_name, num_pipelines, status,
+             streams_sustained, limit_note) = result
             print_stream_density_result(
-                status, num_pipelines, streams_sustained, results_dir)
+                status, num_pipelines, streams_sustained, results_dir,
+                limit_note)
     elif len(target_fps_list) == 1:
         # single target_fps stream density mode:
         print('starting stream density...')
@@ -283,17 +299,23 @@ def main():
         results = stream_density.run_stream_density(
             env_vars, compose_files, [target_fps_list[0]], [container_name],
             explicit_target_fps)
-        target_fps, container_name, num_pipelines, status, streams_sustained = results[0]
+        (target_fps, container_name, num_pipelines, status,
+         streams_sustained, limit_note) = results[0]
         print_stream_density_result(
-            status, num_pipelines, streams_sustained, results_dir)
+            status, num_pipelines, streams_sustained, results_dir,
+            limit_note)
     else:
         # regular --pipelines mode:
         stream_density.clean_up_pipeline_logs(results_dir)
         if my_args.pipelines > 0:
             env_vars["PIPELINE_COUNT"] = str(my_args.pipelines)
-        docker_compose_containers("up", compose_files=compose_files,
-                                  compose_post_args="-d",
-                                  env_vars=env_vars)
+        _, _, returncode = docker_compose_containers(
+            "up", compose_files=compose_files,
+            compose_post_args="-d", env_vars=env_vars)
+        if returncode:
+            docker_compose_containers(
+                "down", compose_files=compose_files, env_vars=env_vars)
+            raise SystemExit(returncode)
         print("Waiting for %ds init duration to complete" % my_args.init_duration)
         time.sleep(my_args.init_duration)
 
@@ -323,6 +345,9 @@ def main():
         # stop all containers and camera-simulator
         docker_compose_containers("down", compose_files=compose_files,
                                   env_vars=env_vars)
+
+    if run_metadata is not None:
+        finish_run(results_dir, run_metadata)
 
     # collect metrics using copy-platform-metrics
     print("workloads finished...")
