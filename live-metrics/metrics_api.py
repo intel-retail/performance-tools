@@ -15,7 +15,8 @@ started.
 Endpoints
 ---------
 GET /health          -> 200 {"status": "ok"}
-GET /metrics         -> time-series JSON (cpu / gpu / npu / memory / power)
+GET /metrics         -> time-series JSON (cpu / gpu / npu / memory / power / mem_bandwidth)
+                        plus per-model inference latency ("inference")
 GET /platform-info   -> hardware summary (processor, iGPU, NPU, memory, storage)
 GET /memory          -> latest single memory snapshot
 GET /device-config   -> optional per-workload device summary (see metrics_parser.build_device_config_payload)
@@ -56,7 +57,7 @@ def health() -> dict[str, str]:
 
 @app.get("/metrics")
 def metrics() -> dict:
-    """Time-series utilization data: CPU, GPU, NPU, memory, power."""
+    """Time-series utilization data (CPU, GPU, NPU, memory, power, memory bandwidth) and per-model inference latency."""
     return build_metrics_payload()
 
 
