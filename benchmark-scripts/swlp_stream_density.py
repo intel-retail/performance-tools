@@ -12,11 +12,19 @@ Scaling is achieved by:
   1. Updating ``stream_density`` in ``zone_config.json``
   2. Re-running ``init.sh`` to regenerate ``.env`` + DLStreamer pipeline config
   3. Generating ``docker-compose.cameras.yaml`` with additional RTSP camera
-     streams (``lp-cams-N``) for each new camera
+     streams (``sad-lp-cams-N``) for each new camera
   4. Restarting ``scene-import`` (imports cloned scenes into SceneScape),
-     ``lp-cams-*``, ``lp-video`` (DLStreamer), and ``scene-understanding-service``
-  5. SceneScape core services (web, controller, broker, etc.), ovms-vlm,
-     behavioral-analysis, seaweedfs, and alert-service stay running
+     ``sad-lp-cams-*``, ``lp-video`` (DLStreamer), and ``scene-understanding-service``
+  5. Reloading the scene controller and region analytics after scene import
+
+For an explicit single-camera scene, a read-only override supplies the scaled
+scene list without modifying the source YAML. After all scenes produce BA
+round trips, warm up and measure only the stabilisation window. Require
+coverage of every scene, at least three BA round trips overall and at least
+one complete VLM pair from the active application file. One or two pairs
+trigger a warning. BA latency never substitutes for VLM latency.
+Incomplete windows are retried at the same density up to three attempts,
+subject to the iteration limit. A diagnostic baseline is not a final KPI.
 
 Sub-commands
 ------------
@@ -30,8 +38,8 @@ Environment variables
 TARGET_LATENCY_MS       Latency threshold in ms  (default: 30000)
 LATENCY_METRIC          Which metric to compare: avg | max  (default: avg)
 SCENE_INCREMENT         Scenes to add per iteration  (default: 1)
-INIT_DURATION           Warm-up seconds after restart  (default: 90)
-STABILISE_DURATION      Extra wait for pipeline to stabilise  (default: 30)
+INIT_DURATION           Warm-up seconds after all scenes are ready (default: 90)
+STABILISE_DURATION      Measurement seconds after warm-up (default: 30)
 RESULTS_DIR             Where to write results  (default: ./results)
 MAX_ITERATIONS          Safety cap on iterations  (default: 50)
 """
@@ -48,17 +56,15 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import defaultdict
-from dataclasses import dataclass, field
-from datetime import datetime
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean, median
 from typing import Dict, List, Optional
 
 import psutil
-
-# Import the latency extractor from the sibling module
-from consolidate_multiple_run_of_metrics import get_vlm_application_latency_stream_density
+import yaml
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -116,6 +122,8 @@ class IterationResult:
     expected_samples: int = 0
     throughput_ratio: float = 1.0  # actual / expected (1.0 = healthy)
     samples_per_scene: float = 0.0
+    scene_counts: Dict[str, int] = field(default_factory=dict)
+    measurement_seconds: float = 0.0
 
 
 @dataclass
@@ -364,18 +372,49 @@ def _read_base_config(app_dir: str) -> dict:
     return {"camera_name": camera, "video_file": video, "scene_name": scene_name}
 
 
+def _scaled_scene_config(app_dir: str, base: dict, num_scenes: int) -> Optional[Path]:
+    source = _zone_config_path(app_dir).with_name("scene-config.yaml")
+    if num_scenes == 1 or not source.is_file():
+        return None
+
+    config = yaml.safe_load(source.read_text())
+    # SUS consumes explicit scenes verbatim, even when STREAM_DENSITY is set.
+    if "scenes" not in config:
+        return None
+    scenes = config["scenes"]
+    camera = base["camera_name"]
+    if (len(scenes) != 1 or scenes[0].get("scene_name") != base["scene_name"]
+            or scenes[0].get("cameras") != [camera]):
+        raise ValueError(f"Expected one matching base scene and camera in {source}")
+    original = scenes[0]
+    for index in range(2, num_scenes + 1):
+        name = f"{base['scene_name']}-{index}"
+        cam = f"{camera}-{index}"
+        clone = dict(original, scene_name=name, cameras=[cam])
+        if "scene_zip" in original:
+            clone["scene_zip"] = name.replace(" ", "-").lower() + ".zip"
+        if "sample_video_urls" in original:
+            clone["sample_video_urls"] = {cam: original["sample_video_urls"][camera]}
+        scenes.append(clone)
+    config["stream_density"] = num_scenes
+    output = Path(app_dir).resolve() / "docker" / "scene-config.density.yaml"
+    output.write_text(yaml.safe_dump(config, sort_keys=False))
+    return output
+
+
 def _generate_cameras_override(app_dir: str, num_scenes: int) -> None:
     """
     Generate ``docker-compose.cameras.yaml`` that adds real RTSP camera
     streams for each additional camera beyond the base one.
 
-    For N scenes, we create lp-cams-2 through lp-cams-N services, each
-    streaming the same video on a unique RTSP path.
+    Use distinct service names so Compose does not inherit the disabled
+    camera2 profile from SWLP's lp-cams-2 service.
     """
     override_path = Path(app_dir) / "docker" / "docker-compose.cameras.yaml"
     base = _read_base_config(app_dir)
     base_camera = base["camera_name"]
     base_video = base["video_file"]
+    scene_config = _scaled_scene_config(app_dir, base, num_scenes)
 
     with open(override_path, "w") as f:
         f.write("# Auto-generated by swlp_stream_density.py — do not edit\n")
@@ -385,7 +424,7 @@ def _generate_cameras_override(app_dir: str, num_scenes: int) -> None:
         # Additional RTSP camera streams (camera 2..N)
         for i in range(2, num_scenes + 1):
             cam_name = f"{base_camera}-{i}"
-            svc_name = f"lp-cams-{i}"
+            svc_name = f"sad-lp-cams-{i}"
             f.write(f"  {svc_name}:\n")
             f.write(f"    image: linuxserver/ffmpeg:version-8.0-cli\n")
             f.write(f'    command: "-nostdin -re -stream_loop -1 '
@@ -405,6 +444,9 @@ def _generate_cameras_override(app_dir: str, num_scenes: int) -> None:
         f.write(f"  scene-understanding-service:\n")
         f.write(f"    environment:\n")
         f.write(f"      STREAM_DENSITY: \"{num_scenes}\"\n")
+        if scene_config:
+            f.write("    volumes:\n")
+            f.write(f"      - {json.dumps(str(scene_config) + ':/app/configs/scene-config.yaml:ro')}\n")
 
     logger.info("Generated cameras override: %s  (%d scenes, %d extra RTSP streams)",
                 override_path, num_scenes, max(0, num_scenes - 1))
@@ -530,10 +572,10 @@ def _wait_for_web_healthy(timeout: int = 300) -> None:
         if attempt % 6 == 0:
             logger.info("  web status: %s  (waiting…)", status)
         time.sleep(5)
-    logger.warning("Web container did not become healthy after %ds — continuing anyway", timeout)
+    raise TimeoutError(f"Web container did not become healthy after {timeout}s")
 
 
-def _scale_pipeline_services(app_dir: str, num_scenes: int, wait: int = 90) -> None:
+def _scale_pipeline_services(app_dir: str, num_scenes: int) -> None:
     """
     Scale the actual video pipeline to N cameras.
 
@@ -579,24 +621,42 @@ def _scale_pipeline_services(app_dir: str, num_scenes: int, wait: int = 90) -> N
 
     # Re-run scene-import to import cloned scenes for new cameras
     logger.info("Re-running scene-import for %d scenes …", num_scenes)
-    _docker_compose(app_dir, "rm -f -s scene-import")
-    _docker_compose(app_dir, "up -d scene-import")
-    # Wait for scene-import to complete (it's a one-shot container)
+    compose = shlex.split(_compose_cmd(app_dir))
+    subprocess.run([*compose, "rm", "-f", "-s", "scene-import"], check=True, timeout=60)
+    subprocess.run([*compose, "up", "-d", "scene-import"], check=True, timeout=120)
+    importer = subprocess.run([*compose, "ps", "-aq", "scene-import"],
+                              capture_output=True, text=True, check=True, timeout=30)
+    containers = importer.stdout.split()
+    if len(containers) != 1:
+        raise RuntimeError(f"Expected one scene-import container, found {len(containers)}")
+    container = containers[0]
+    status = subprocess.run(["docker", "wait", container], capture_output=True,
+                            text=True, check=True, timeout=120)
+    if status.stdout.strip() != "0":
+        raise RuntimeError(f"Scene import failed: {status.stdout.strip()}")
+    if num_scenes > 1:
+        # Both services cache the scene topology independently.
+        services = subprocess.run([*compose, "config", "--services"], capture_output=True,
+                                  text=True, check=True, timeout=30).stdout.splitlines()
+        for service in ("scene", "analytics"):
+            if service not in services:
+                continue
+            subprocess.run([*compose, "restart", "--no-deps", service], check=True, timeout=60)
     time.sleep(15)
 
     # Force-recreate lp-video so updated DLStreamer config is mounted
     logger.info("Recreating lp-video (DLStreamer) with new config …")
-    _docker_compose(app_dir, "up -d --force-recreate lp-video")
+    subprocess.run([*compose, "up", "-d", "--force-recreate", "--no-deps", "lp-video"],
+                   check=True, timeout=120)
 
     # Force-recreate scene-understanding-service to pick up new env / scene subscriptions
     logger.info("Recreating scene-understanding-service …")
-    _docker_compose(app_dir, "up -d --force-recreate scene-understanding-service")
-
-    logger.info("Waiting %ds for services to initialise …", wait)
-    time.sleep(wait)
+    subprocess.run([*compose, "up", "-d", "--force-recreate", "--no-deps",
+                    "scene-understanding-service"], check=True, timeout=120)
 
 
 def _clean_cameras_override(app_dir: str) -> None:
+    (Path(app_dir) / "docker" / "scene-config.density.yaml").unlink(missing_ok=True)
     override_path = Path(app_dir) / "docker" / "docker-compose.cameras.yaml"
     if override_path.exists():
         override_path.unlink()
@@ -607,7 +667,7 @@ def _clean_cameras_override(app_dir: str) -> None:
 # Latency collection
 # ---------------------------------------------------------------------------
 
-def _collect_latency_from_docker_logs(app_dir: str, duration_secs: int = 30, num_scenes: int = 1) -> Dict[str, float]:
+def _collect_latency_from_docker_logs(start: datetime, end: datetime):
     """
     Extract end-to-end latency from scene-understanding-service docker logs.
 
@@ -615,18 +675,16 @@ def _collect_latency_from_docker_logs(app_dir: str, duration_secs: int = 30, num
     corresponding "BA queue: status update" (timestamp) for the same person_id
     + region_id pair.
 
-    Returns a dict with latency statistics.
+    Return latency statistics and counts of unambiguous pairs per scene.
     """
     container = "storewide-lp-scene-understanding-service-1"
-    since_arg = f"--since={duration_secs + 30}s"
-    cmd = f"docker logs {container} {since_arg} 2>&1"
-    result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-    if result.returncode != 0:
-        logger.warning("Failed to get docker logs: %s", result.stderr[:200])
-        return {}
+    result = subprocess.run(
+        ["docker", "logs", "--since", start.isoformat(), "--until", end.isoformat(), container],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True, timeout=30)
 
     # Parse structured JSON log lines
-    ba_requests: Dict[str, datetime] = {}  # key: person_id+region_id -> last_frame_ts
+    ba_requests = defaultdict(dict)
+    counts = Counter()
     latencies: list = []
 
     for line in result.stdout.splitlines():
@@ -641,26 +699,43 @@ def _collect_latency_from_docker_logs(app_dir: str, duration_secs: int = 30, num
         event = entry.get("event", "")
         person_id = entry.get("person_id", "")
         region_id = entry.get("region_id", "")
-        key = f"{person_id}:{region_id}"
+        key = (person_id, region_id)
+        scene = entry.get("scene_id") or entry.get("scene_name")
+        if person_id == "" or region_id == "":
+            continue
 
         if event == "Published BA request":
             last_frame_ts = entry.get("last_frame_ts", "")
-            if last_frame_ts:
+            if last_frame_ts and scene is not None:
                 try:
                     ts = datetime.fromisoformat(last_frame_ts.replace("Z", "+00:00"))
-                    ba_requests[key] = ts
+                    if ts.tzinfo and start <= ts < end:
+                        ba_requests[key][scene] = ts
                 except (ValueError, TypeError):
                     pass
 
         elif event == "BA queue: status update" and key in ba_requests:
+            pending = ba_requests[key]
+            # Some BA versions omit scene_id on replies. Never guess between clones.
+            if scene is None:
+                if len(pending) != 1:
+                    logger.warning("Ambiguous BA reply for %s; discarding pending pairs", key)
+                    del ba_requests[key]
+                    continue
+                scene = next(iter(pending))
+            if scene not in pending:
+                continue
+            frame = pending.pop(scene)
+            if not pending:
+                del ba_requests[key]
             ts_str = entry.get("timestamp", "")
             if ts_str:
                 try:
                     ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                    start = ba_requests.pop(key)
-                    delta_ms = (ts - start).total_seconds() * 1000
-                    if delta_ms > 0:
+                    if ts.tzinfo and frame < ts < end:
+                        delta_ms = (ts - frame).total_seconds() * 1000
                         latencies.append(delta_ms)
+                        counts[scene] += 1
                 except (ValueError, TypeError):
                     pass
 
@@ -671,72 +746,97 @@ def _collect_latency_from_docker_logs(app_dir: str, duration_secs: int = 30, num
         stats["e2e_latency_median_ms"] = median(latencies)
         stats["e2e_latency_min_ms"] = min(latencies)
         stats["e2e_latency_max_ms"] = max(latencies)
-        # Use the configured scene count (log-based counting is unreliable
-        # because cloned scenes sharing the same video may not all produce
-        # detections within the collection window).
-        stats["active_scenes"] = num_scenes
+        stats["active_scenes"] = len(counts)
         logger.info("Collected %d BA round-trip latency samples  (avg=%.0fms, active_scenes=%d)",
                      len(latencies), stats["e2e_latency_avg_ms"], stats["active_scenes"])
     else:
         logger.warning("No BA round-trip samples found in docker logs")
 
-    # Also try the vlm_application_metrics files as a secondary source
-    file_stats = _collect_latency_from_files(os.path.join(app_dir, "results"))
-    stats.update(file_stats)
+    return stats, counts
 
+
+def _wait_for_scenes(num_scenes, timeout=300):
+    start = datetime.now(timezone.utc)
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"SAD startup timeout: expected {num_scenes} active scenes")
+        time.sleep(min(5, remaining))
+        _, counts = _collect_latency_from_docker_logs(start, datetime.now(timezone.utc))
+        logger.info("SAD ready scenes: %d/%d", len(counts), num_scenes)
+        if len(counts) == num_scenes:
+            return set(counts)
+
+
+def _collect_latency_from_files(results_dir: str, start: datetime, end: datetime) -> Dict[str, float]:
+    """Exclude overlapping event groups before applying the measurement window."""
+    scene_dir = Path(results_dir) / "swlp"
+    directory = scene_dir if scene_dir.is_dir() else Path(results_dir)
+    files = list(directory.glob("vlm_application_metrics*.txt"))
+    if len(files) != 1:
+        logger.warning("Expected one active SAD application metrics file, found %d", len(files))
+        return {"vlm_pair_count": 0}
+
+    since, until = int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+    events = defaultdict(list)
+    with files[0].open() as log:
+        for line_number, line in enumerate(log, 1):
+            fields = dict(re.findall(r"\b(\w+)=(\S+)", line))
+            stream = fields.get("id")
+            event = fields.get("event")
+            if (fields.get("application") != "Scene-Understanding-Service"
+                    or stream not in ("suspcious-activity", "suspicious-activity")
+                    or event not in ("start", "end")):
+                continue
+            timestamp = fields.get("timestamp_ms", "")
+            if not timestamp.isdecimal():
+                logger.warning("Invalid SAD timestamp at %s:%d", files[0].name, line_number)
+                return {"vlm_pair_count": 0}
+            events[stream].append((int(timestamp), line_number, event))
+
+    durations = defaultdict(list)
+    for stream, records in events.items():
+        # Starts are backdated to last_frame_ts. A warmup request can overlap
+        # the window; without request IDs neither end can be assigned safely.
+        depth = 0
+        for ts, line_number, event in sorted(records):
+            if event == "start":
+                if depth == 0:
+                    begin, start_line = ts, line_number
+                    ambiguous = False
+                elif depth == 1:
+                    ambiguous = True
+                    logger.warning("Skipping overlapping SAD events at %s:%d", files[0].name, line_number)
+                depth += 1
+                continue
+            if not depth:
+                logger.warning("Unmatched SAD end at %s:%d", files[0].name, line_number)
+                continue
+            depth -= 1
+            if not depth and not ambiguous and start_line < line_number and since <= begin < ts < until:
+                durations[stream].append(ts - begin)
+
+    stats = {f"vlm_Scene-Understanding-Service_{stream}_avg_ms": mean(values[-20:])
+             for stream, values in durations.items()}
+    stats["vlm_pair_count"] = sum(map(len, durations.values()))
     return stats
-
-
-def _collect_latency_from_files(results_dir: str) -> Dict[str, float]:
-    """
-    Use ``get_vlm_application_latency_stream_density`` to extract latency
-    from the most recent vlm_application_metrics file, using only the
-    last 20 completed start/end pairs to reflect current-iteration
-    performance.
-    """
-    all_stats: Dict[str, float] = {}
-    search_dirs = [results_dir, "/tmp"]
-    # Also search immediate subdirectories (e.g. results/swlp/, results/ba/)
-    if os.path.isdir(results_dir):
-        for entry in os.listdir(results_dir):
-            sub = os.path.join(results_dir, entry)
-            if os.path.isdir(sub):
-                search_dirs.append(sub)
-    for d in search_dirs:
-        if not os.path.isdir(d):
-            continue
-        try:
-            stats = get_vlm_application_latency_stream_density(d, last_n_pairs=20)
-            if stats:
-                # Convert to a consistent format
-                for app_id, avg_ms in stats.items():
-                    all_stats[f"vlm_{app_id}_avg_ms"] = avg_ms
-                logger.info("VLM file-based latency: %s", stats)
-        except Exception as e:
-            logger.warning("Failed to parse vlm metrics in %s: %s", d, e)
-    return all_stats
 
 
 def _extract_latency_value(stats: Dict[str, float], metric: str) -> float:
     """
     Given the latency stats dict, return a single representative latency (ms).
 
-    Prefers ``get_vlm_application_latency_stream_density`` file-based values,
-    falls back to docker-log E2E latency.
+    BA status updates measure queue traffic, not VLM inference latency.
     """
     # Primary: vlm_application_metrics file values
     vlm_values = [v for k, v in stats.items()
-                  if k.startswith("vlm_") and isinstance(v, (int, float)) and v > 0]
+                  if k.startswith("vlm_") and k.endswith("_avg_ms")
+                  and isinstance(v, (int, float)) and v > 0]
     if vlm_values:
         if metric == "max":
             return max(vlm_values)
         return mean(vlm_values)
-
-    # Fallback: docker-log based E2E latency
-    if metric == "max" and "e2e_latency_max_ms" in stats:
-        return stats["e2e_latency_max_ms"]
-    if "e2e_latency_avg_ms" in stats:
-        return stats["e2e_latency_avg_ms"]
 
     return 0.0
 
@@ -797,7 +897,7 @@ class SADStreamDensity:
     latency exceeds *target_latency_ms*.
 
     What gets scaled at each iteration:
-      - RTSP camera streams  (lp-cams-N)  → real video feed
+      - RTSP camera streams  (sad-lp-cams-N)  → real video feed
       - DLStreamer pipelines (lp-video)    → inference per camera
       - SceneScape scenes    (scene-import) → scene clones in SceneScape DB
       - scene-understanding-service subscriptions  → MQTT topics for each scene
@@ -833,13 +933,16 @@ class SADStreamDensity:
         self.scene_increment = scene_increment
         self.init_duration = init_duration
         self.stabilise_duration = stabilise_duration
+        if init_duration < 0 or stabilise_duration <= 0:
+            raise ValueError("SAD needs non-negative warmup and positive measurement duration")
         self.results_dir = os.path.abspath(results_dir)
         self.max_iterations = max_iterations
         self.single_run = single_run
         self.single_run_scenes = single_run_scenes
         self.min_throughput_ratio = min_throughput_ratio
-        # Minimum VLM file pairs required before a latency reading is trusted.
-        self.min_vlm_samples = 3
+        self.min_ba_samples = 3
+        # WSF's baseline-miss hook uses this legacy name for the BA count.
+        self.min_vlm_samples = self.min_ba_samples
         os.makedirs(self.results_dir, exist_ok=True)
 
     # ---- public API -------------------------------------------------------
@@ -852,6 +955,8 @@ class SADStreamDensity:
         num_scenes = self.single_run_scenes if self.single_run else 1
         max_iter = 1 if self.single_run else self.max_iterations
         best: Optional[IterationResult] = None
+        baseline_rate = None
+        incomplete_attempts = 0
 
         for iteration in range(1, max_iter + 1):
             print(f"\n{'='*70}")
@@ -877,25 +982,35 @@ class SADStreamDensity:
             _clean_metrics(self.results_dir)
 
             # Scale to desired scene count (real pipeline scaling)
-            _scale_pipeline_services(self.app_dir, num_scenes, wait=self.init_duration)
-
-            # Wait for pipeline to stabilise and collect data
+            _scale_pipeline_services(self.app_dir, num_scenes)
+            try:
+                ready_scenes = _wait_for_scenes(num_scenes)
+            except TimeoutError:
+                self._save_incomplete_baseline(result, num_scenes)
+                raise
+            time.sleep(self.init_duration)
             logger.info("Collecting data for %ds …", self.stabilise_duration)
+            start = datetime.now(timezone.utc)
+            print(f"SWEEPING-START: {start.astimezone().isoformat()}")
             time.sleep(self.stabilise_duration)
+            end = datetime.now(timezone.utc)
+            duration = (end - start).total_seconds()
 
-            # Collect latency from docker logs (primary) + metrics files (secondary)
-            stats = _collect_latency_from_docker_logs(self.app_dir, self.stabilise_duration, num_scenes)
+            stats, counts = _collect_latency_from_docker_logs(start, end)
+            stats.update(_collect_latency_from_files(self.results_dir, start, end))
             latency = _extract_latency_value(stats, self.latency_metric)
 
             # Throughput: compare actual samples to expected
             actual_samples = int(stats.get("e2e_latency_count", 0))
-            # Defer baseline until the first iteration that produces real samples;
-            # setting it from a zero-sample scene 1 would corrupt all later ratios.
-            if not hasattr(self, '_baseline_rate') and actual_samples > 0:
-                self._baseline_rate = actual_samples
-            _rate = getattr(self, '_baseline_rate', None)
-            expected_samples = num_scenes * _rate if _rate is not None else 0
-            throughput_ratio = actual_samples / expected_samples if expected_samples > 0 else 0.0
+            vlm_pairs = stats["vlm_pair_count"]
+            complete = (latency > 0 and vlm_pairs >= 1
+                        and actual_samples >= self.min_ba_samples
+                        and set(counts) == ready_scenes)
+            if complete and num_scenes == 1:
+                baseline_rate = actual_samples / duration
+            expected = num_scenes * baseline_rate * duration if baseline_rate else 0
+            expected_samples = round(expected)
+            throughput_ratio = actual_samples / expected_samples if expected_samples else 0.0
             samples_per_scene = actual_samples / num_scenes if num_scenes > 0 else 0
 
             it_result = IterationResult(
@@ -909,25 +1024,31 @@ class SADStreamDensity:
                 expected_samples=expected_samples,
                 throughput_ratio=throughput_ratio,
                 samples_per_scene=samples_per_scene,
+                scene_counts=dict(counts),
+                measurement_seconds=duration,
             )
 
             self._print_iteration(it_result)
+            print(f"SWEEPING-STOP: {end.astimezone().isoformat()}")
 
             # Insufficient data: retry the same scene count (don't advance).
-            # Requires both a non-zero latency reading AND enough e2e samples
-            # to be statistically meaningful; zero-sample readings are not trusted.
-            if latency == 0 or actual_samples < self.min_vlm_samples:
+            if not complete:
                 print(f"  ⚠ INSUFFICIENT DATA (e2e_samples={actual_samples}, "
-                      f"min={self.min_vlm_samples}) – retrying same scene count")
-                logger.warning("Insufficient samples at %d scene(s); not advancing.",
-                               num_scenes)
+                      f"min_ba={self.min_ba_samples}, vlm_pairs={vlm_pairs}, "
+                      "min_vlm=1) – retrying same scene count")
+                incomplete_attempts += 1
+                logger.warning("Incomplete SAD window: VLM latency=%s, ready=%s measured=%s",
+                               latency, ready_scenes, counts)
+                if iteration == max_iter or incomplete_attempts >= 3:
+                    self._save_incomplete_baseline(result, num_scenes)
+                    raise RuntimeError("SAD inconclusive: no complete measurement before retry limit")
                 continue
+            incomplete_attempts = 0
 
             # Pass/fail: latency must be within threshold AND throughput must be healthy.
             latency_ok = latency > 0 and latency <= self.target_latency_ms
             # Only enforce throughput gate when a baseline has been established.
-            _rate = getattr(self, '_baseline_rate', None)
-            throughput_ok = _rate is None or throughput_ratio >= self.min_throughput_ratio
+            throughput_ok = baseline_rate is None or throughput_ratio >= self.min_throughput_ratio
 
             if latency_ok and throughput_ok:
                 it_result.passed = True
@@ -968,6 +1089,16 @@ class SADStreamDensity:
 
     # ---- output -----------------------------------------------------------
 
+    def _save_incomplete_baseline(self, result: StreamDensityResult, scenes: int) -> None:
+        if not result.iterations or result.iterations[0].num_scenes != 1:
+            return
+        path = Path(self.results_dir) / f"sad_incomplete_{time.time_ns()}.json"
+        with path.open("x") as output:
+            json.dump({"status": "inconclusive", "attempted_scenes": scenes,
+                       "target_latency_ms": result.target_latency_ms,
+                       "baseline": asdict(result.iterations[0])}, output, indent=2)
+        logger.warning("Incomplete SAD scaling; diagnostic baseline only: %s", path)
+
     def _print_header(self) -> None:
         print("=" * 70)
         print("SAD Stream Density – Scene-Based Latency Scaling")
@@ -976,13 +1107,17 @@ class SADStreamDensity:
         print(f"  Latency Metric:    {self.latency_metric}")
         print(f"  Scene Increment:   +{self.scene_increment}")
         print(f"  Init Duration:     {self.init_duration}s")
-        print(f"  Stabilise:         {self.stabilise_duration}s")
+        print(f"  Measurement:       {self.stabilise_duration}s")
         print(f"  Results Dir:       {self.results_dir}")
         print(f"  Single-run Mode:   {self.single_run}")
         print("=" * 70)
 
     def _print_iteration(self, it: IterationResult) -> None:
         print(f"\n  Scenes:   {it.num_scenes}")
+        pairs = it.latency_details["vlm_pair_count"]
+        print(f"  Latency Source: {'VLM application metrics' if pairs else 'unavailable'}")
+        if 0 < pairs < 3:
+            logger.warning("Limited SAD latency evidence: %d complete VLM pair(s)", pairs)
         print(f"  Latency:  {it.latency_ms:.0f}ms")
         print(f"  Throughput: {it.actual_samples}/{it.expected_samples} samples "
               f"({it.throughput_ratio:.0%}, {it.samples_per_scene:.1f}/scene)")
@@ -1025,6 +1160,7 @@ class SADStreamDensity:
                 {
                     "num_scenes": it.num_scenes,
                     "latency_ms": round(it.latency_ms, 2),
+                    "latency_source": "VLM application metrics",
                     "passed": it.passed,
                     "memory_percent": round(it.memory_percent, 1),
                     "cpu_percent": round(it.cpu_percent, 1),
@@ -1033,6 +1169,8 @@ class SADStreamDensity:
                     "actual_samples": it.actual_samples,
                     "expected_samples": it.expected_samples,
                     "samples_per_scene": round(it.samples_per_scene, 1),
+                    "scene_counts": it.scene_counts,
+                    "measurement_seconds": it.measurement_seconds,
                     "latency_details": {
                         k: round(v, 2) if isinstance(v, float) else v
                         for k, v in it.latency_details.items()
