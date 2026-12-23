@@ -9,8 +9,10 @@ Implements stream density testing for Dine-In application using LATENCY as the
 scaling metric. Increases concurrent image validations until target latency is exceeded.
 
 Flow:
-  1. Start dine-in services
-  2. Send N concurrent image validation requests (density = N images)
+  1. Start dine-in services, retry connection errors within the 300 s
+     readiness limit, discard one real validation and wait --init_duration.
+  2. Repeat complete batches of N concurrent requests until --min_requests
+     is reached. Every request must succeed. TPS uses elapsed batch time.
   3. Collect VLM latency from API responses and vlm_metrics_logger
   4. If latency <= target: increase density by +1 image, repeat
   5. If latency > target: STOP, report max density = previous iteration
@@ -37,6 +39,7 @@ import shlex
 import subprocess
 import traceback
 import asyncio
+import math
 import psutil
 import logging
 from pathlib import Path
@@ -208,7 +211,7 @@ class DineInImageValidator:
         Returns:
             Dict with latency_ms, success, error, and response data
         """
-        start_time = time.time()
+        start_time = time.monotonic()
         result = {
             "request_id": request_id,
             "image_id": image_path.stem,
@@ -235,11 +238,9 @@ class DineInImageValidator:
                 data=data,
                 timeout=timeout
             ) as resp:
-                result["latency_ms"] = (time.time() - start_time) * 1000
-                
                 if resp.status == 200:
-                    result["success"] = True
                     response_data = await resp.json()
+                    result["latency_ms"] = (time.monotonic() - start_time) * 1000
                     result["response"] = response_data
                     # Log validation outcome
                     accuracy = response_data.get("accuracy_score", 0)
@@ -263,6 +264,7 @@ class DineInImageValidator:
                         logger.info(f"[VALIDATE] {request_id} | EXTRA: {extra_names}")
                     if mismatches:
                         logger.info(f"[VALIDATE] {request_id} | QUANTITY MISMATCHES: {mismatches}")
+                    result["success"] = True
                 else:
                     result["error"] = f"HTTP {resp.status}: {await resp.text()}"
                     
@@ -270,7 +272,7 @@ class DineInImageValidator:
             result["latency_ms"] = self.timeout * 1000
             result["error"] = f"Timeout after {self.timeout}s"
         except Exception as e:
-            result["latency_ms"] = (time.time() - start_time) * 1000
+            result["latency_ms"] = (time.monotonic() - start_time) * 1000
             result["error"] = str(e)
         
         return result
@@ -278,7 +280,8 @@ class DineInImageValidator:
     async def run_concurrent_validations(
         self,
         density: int,
-        iteration: int
+        iteration: int,
+        batch: int = 0
     ) -> List[Dict]:
         """
         Run N concurrent image validations.
@@ -298,7 +301,7 @@ class DineInImageValidator:
         requests = []
         for i in range(density):
             img_path, order = self.test_data[i % len(self.test_data)]
-            request_id = f"iter{iteration}_img{i}_{img_path.stem}"
+            request_id = f"iter{iteration}_batch{batch}_img{i}_{img_path.stem}"
             requests.append((img_path, order, request_id))
         
         logger.info(f"Starting {density} concurrent validations")
@@ -387,6 +390,8 @@ class DineInStreamDensity:
         self.latency_metric = latency_metric
         self.density_increment = density_increment
         self.init_duration = init_duration
+        if min_requests < 1 or init_duration < 0 or concurrent_images < 1:
+            raise ValueError("Require positive request counts and non-negative warmup")
         self.min_requests = min_requests
         self.request_timeout = request_timeout
         self.single_run = single_run
@@ -425,6 +430,23 @@ class DineInStreamDensity:
         """
         self._print_header()
         
+        if not self._check_memory_safe():
+            raise RuntimeError("Insufficient memory to start Order Accuracy")
+        self._clean_metrics_files()
+        self._start_services()
+        try:
+            self._wait_for_ready()
+            validator = DineInImageValidator(
+                self.api_endpoint, str(self.images_dir), str(self.orders_file),
+                timeout=self.request_timeout)
+            print("Warming up the model with one discarded validation")
+            asyncio.run(self._validate_batches(validator, 1, 0, 1))
+            time.sleep(self.init_duration)
+            return self._measure_densities(validator)
+        finally:
+            self._stop_services()
+
+    def _measure_densities(self, validator: DineInImageValidator) -> DineInDensityResult:
         # In single_run mode, just run once with specified concurrent_images
         density = self.concurrent_images if self.single_run else 1
         max_iter = 1 if self.single_run else self.max_iterations
@@ -433,7 +455,6 @@ class DineInStreamDensity:
         
         for iteration in range(1, max_iter + 1):
             print(f"\n{'='*70}")
-            print(f"Iteration {iteration}: Testing density={density} concurrent images")
             print(f"{'='*70}")
             
             # Memory safety check
@@ -441,27 +462,14 @@ class DineInStreamDensity:
                 print(f"Memory threshold exceeded. Stopping at density={density - self.density_increment}")
                 break
             
-            # Clean previous metrics only on first iteration
-            # (subsequent iterations append to metrics files)
-            if iteration == 1:
-                self._clean_metrics_files()
-            
-            # Start services if not running (first iteration)
-            if iteration == 1:
-                self._start_services()
-                self._wait_for_ready()
-            
-            # Run benchmark iteration
-            result = self._run_iteration(density, iteration)
-            
-            if result.total_requests < self.min_requests:
-                print(f"WARNING: Only completed {result.total_requests} requests (need {self.min_requests})")
+            result, end = self._run_iteration(validator, density, iteration)
             
             self.iterations.append(result)
             total_images += result.successful_requests
             
             # Print results
             self._print_iteration_results(result)
+            print(f"SWEEPING-STOP: {end.isoformat()}")
             
             # Check against target
             current_latency = self._get_latency_metric(result)
@@ -479,9 +487,6 @@ class DineInStreamDensity:
                 print(f"  ✗ FAILED (latency {current_latency/1000:.2f}s > {self.target_latency_ms/1000:.2f}s)")
                 result.passed = False
                 break
-        
-        # Stop services
-        self._stop_services()
         
         # Build final result
         density_result = DineInDensityResult(
@@ -502,7 +507,21 @@ class DineInStreamDensity:
         
         return density_result
     
-    def _run_iteration(self, density: int, iteration: int) -> DineInIterationResult:
+    async def _validate_batches(self, validator, density, iteration, minimum):
+        results = []
+        for batch in range(math.ceil(minimum / density)):
+            rows = await validator.run_concurrent_validations(density, iteration, batch)
+            if len(rows) != density or not all(
+                    row.get("success") and math.isfinite(row["latency_ms"])
+                    and row["latency_ms"] > 0 for row in rows):
+                phase = "warmup" if iteration == 0 else f"density {density}"
+                raise RuntimeError(f"Incomplete validation batch during {phase}: "
+                                   f"expected {density} successful requests")
+            results.extend(rows)
+        return results
+
+    def _run_iteration(self, validator: DineInImageValidator, density: int,
+                       iteration: int) -> Tuple[DineInIterationResult, datetime]:
         """
         Run a single density iteration with N concurrent images.
         
@@ -513,24 +532,13 @@ class DineInStreamDensity:
         Returns:
             DineInIterationResult with metrics
         """
-        # Create validator
-        validator = DineInImageValidator(
-            api_endpoint=self.api_endpoint,
-            images_dir=str(self.images_dir),
-            orders_file=str(self.orders_file),
-            timeout=self.request_timeout
-        )
-        
-        # Run concurrent validations
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        
-        try:
-            results = loop.run_until_complete(
-                validator.run_concurrent_validations(density, iteration)
-            )
-        finally:
-            loop.close()
+        print(f"SWEEPING-START: {datetime.now().astimezone().isoformat()}")
+        print(f"Iteration {iteration}: Testing density={density} concurrent images")
+        start = time.monotonic()
+        results = asyncio.run(self._validate_batches(
+            validator, density, iteration, self.min_requests))
+        total_time_sec = time.monotonic() - start
+        end = datetime.now().astimezone()
         
         # Collect latencies from successful requests
         latencies = [r["latency_ms"] for r in results if r.get("success")]
@@ -567,8 +575,7 @@ class DineInStreamDensity:
         max_latency = max(sorted_latencies) if sorted_latencies else 0
         
         # TPS calculated from successful requests / total time
-        total_time_sec = max_latency / 1000 if max_latency > 0 else 1
-        avg_tps = successful / total_time_sec if successful > 0 else 0.0
+        avg_tps = successful / total_time_sec
         
         # System metrics
         memory_percent = psutil.virtual_memory().percent
@@ -591,7 +598,7 @@ class DineInStreamDensity:
         )
         # Attach raw results for detailed validation export
         iteration_result._raw_results = results
-        return iteration_result
+        return iteration_result, end
     
     def _get_latency_metric(self, result: DineInIterationResult) -> float:
         """Get the configured latency metric value."""
@@ -681,35 +688,23 @@ class DineInStreamDensity:
     
     def _wait_for_ready(self):
         """Wait for services to be ready."""
-        print(f"Waiting {self.init_duration}s for services to initialize...")
+        print("Waiting up to 300s for the validation API...")
         
         # Poll for health
         import urllib.request
         import urllib.error
         
-        start = time.time()
-        ready = False
-        
-        while time.time() - start < self.init_duration:
+        deadline = time.monotonic() + 300
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
                 req = urllib.request.Request(f"{self.api_endpoint}/health")
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with urllib.request.urlopen(req, timeout=min(5, remaining)) as resp:
                     if resp.status == 200:
-                        ready = True
-                        break
-            except Exception:
-                pass
-            time.sleep(5)
-        
-        if ready:
-            print("Services ready!")
-            # Additional warmup time
-            remaining = self.init_duration - (time.time() - start)
-            if remaining > 0:
-                print(f"Additional warmup: {remaining:.0f}s")
-                time.sleep(remaining)
-        else:
-            print("WARNING: Services may not be fully ready")
+                        return
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+                logger.info("API not ready: %s", error)
+            time.sleep(max(0, min(5, deadline - time.monotonic())))
+        raise TimeoutError("Order Accuracy API not ready after 300s")
     
     def _docker_compose(self, action: str):
         """Execute docker compose command."""
