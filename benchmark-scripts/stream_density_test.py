@@ -264,65 +264,95 @@ class Testing(unittest.TestCase):
                 self.assertEqual(stream_density.is_env_non_empty(
                     env_vars, key), expected)
 
-    def test_check_non_empty_result_logs_max_tries(self):
-        # no file at all case:
-        try:
-            stream_density.check_non_empty_result_logs(
-                1, './non-existing-results', 'abc')
-            self.fail('expected ValueError exception')
-        except ValueError as ex:
-            self.assertTrue("""ERROR: cannot find all pipeline log files
-                    after max retries""" in str(ex))
-        # 1 file only but 2 pipelines:
-        test_results_dir = './test_results'
-        testFile = os.path.join(
-            test_results_dir,
-            'pipeline12345656_abc.log')
-        try:
-            os.makedirs(test_results_dir)
-            # create a non empty temporary log file
-            with open(testFile, 'w') as file:
-                file.write('this is a test')
-            stream_density.check_non_empty_result_logs(
-                2, test_results_dir, 'abc')
-            self.fail('expected ValueError exception')
-        except ValueError as ex:
-            self.assertTrue("""ERROR: cannot find all pipeline log files
-                    after max retries""" in str(ex))
-        finally:
-            if os.path.exists(testFile):
-                os.remove(testFile)
-            if not os.listdir(test_results_dir):
-                os.rmdir(test_results_dir)
+    @patch('stream_density.get_pipeline_stream_count', return_value=2)
+    def test_readiness_requires_new_complete_samples_for_every_stream(self, _):
+        with tempfile.TemporaryDirectory() as root:
+            first = os.path.join(root, 'pipeline_stream0_run_gst.log')
+            second = os.path.join(root, 'pipeline_stream1_run_gst.log')
+            with open(first, 'w') as log:
+                log.write('15,1\n' * 100)
+            previous = stream_density.snapshot_fps_logs(root, 'gst')
+            with open(second, 'w') as log:
+                log.write('fps,duration_seconds\nnan,1\n15,0\n15,1')
+            with self.assertRaisesRegex(TimeoutError, r'pending indices: \[0, 1\]'):
+                stream_density.wait_for_streams(1, root, 'gst', previous, timeout=0)
+            with open(first, 'w') as log:
+                log.write('0,1\n')
+            with open(second, 'a') as log:
+                log.write('\n')
+            stream_density.wait_for_streams(1, root, 'gst', previous, timeout=0)
 
-    def test_check_non_empty_result_logs_success(self):
-        test_results_dir = './test_results'
-        testFile1 = os.path.join(
-            test_results_dir, 'pipeline12345656_abc.log')
-        testFile2 = os.path.join(
-            test_results_dir, 'pipeline98765432_abc.log')
-        try:
-            os.makedirs(test_results_dir)
-            # create two non empty temporary log files
-            with open(testFile1, 'w') as file:
-                file.write('this is a test')
-            with open(testFile2, 'w') as file:
-                file.write('another file for testing')
+    def test_timeout_before_and_after_warmup_are_distinct(self):
+        elapsed = 0
 
-            stream_density.check_non_empty_result_logs(
-                2, test_results_dir, 'abc')
-            stream_density.check_non_empty_result_logs(
-                2, test_results_dir, 'abc')
-        except ValueError as ex:
-            self.fail("""ERROR: cannot find all pipeline log files
-                    after max retries""")
-        finally:
-            if os.path.exists(testFile1):
-                os.remove(testFile1)
-            if os.path.exists(testFile2):
-                os.remove(testFile2)
-            if not os.listdir(test_results_dir):
-                os.rmdir(test_results_dir)
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with tempfile.TemporaryDirectory() as root, \
+                patch('stream_density.time.monotonic', side_effect=lambda: elapsed), \
+                patch('stream_density.time.sleep', side_effect=advance), \
+                patch('stream_density.measure_pipeline_memory', return_value=100), \
+                patch('stream_density.check_can_add_pipelines', return_value=True), \
+                patch('stream_density.benchmark.docker_compose_containers') as compose, \
+                patch('stream_density.get_pipeline_stream_count', return_value=1), \
+                patch('stream_density.calculate_multi_stream_fps') as calculate, \
+                redirect_stdout(io.StringIO()):
+            def start(action, **kwargs):
+                if action == 'up' and compose.call_count == 4:
+                    with open(os.path.join(root, 'pipeline_stream0_run_gst.log'), 'w') as log:
+                        log.write('15,1\n')
+
+            compose.side_effect = start
+            result = stream_density.run_pipeline_iterations(
+                {'INIT_DURATION': '10', 'CONSECUTIVE_FAIL_WINDOWS': '2'},
+                [], root, 'gst', 15)
+            self.assertEqual(result[1], stream_density.STATUS_FAIL)
+            calculate.assert_not_called()
+            with open(os.path.join(root, stream_density.LATENCY_SAMPLES_FILENAME)) as log:
+                records = [json.loads(line) for line in log]
+            self.assertEqual(
+                [(r['reason'], r['status'], r['startup_seconds'], r['duration_seconds'])
+                 for r in records],
+                [('startup_timeout', 'inconclusive', 300, 0),
+                 ('sample_timeout', 'inconclusive', 0, 200)])
+
+    def test_late_stream_gets_full_window_after_common_warmup(self):
+        elapsed = 0
+        with tempfile.TemporaryDirectory() as root:
+            paths = [os.path.join(root, f'pipeline_stream{i}_run_gst.log')
+                     for i in range(2)]
+
+            def advance(seconds):
+                nonlocal elapsed
+                if seconds == 15:  # compose teardown
+                    return
+                elapsed += seconds
+                for path, ready in zip(paths, (1, 145)):
+                    if elapsed >= ready:
+                        with open(path, 'a') as log:
+                            log.write('99,1\n' if elapsed <= 155 else '10,1\n')
+
+            with patch('stream_density.time.monotonic', side_effect=lambda: elapsed), \
+                    patch('stream_density.time.sleep', side_effect=advance), \
+                    patch('stream_density.measure_pipeline_memory', return_value=100), \
+                    patch('stream_density.check_can_add_pipelines', return_value=True), \
+                    patch('stream_density.benchmark.docker_compose_containers'), \
+                    patch('stream_density.get_pipeline_stream_count', return_value=2), \
+                    patch('stream_density.build_per_stream_target_fps',
+                          side_effect=lambda d, *a, **k: {n: 15 for n in d}), \
+                    redirect_stdout(io.StringIO()):
+                stream_density.run_pipeline_iterations(
+                    {'INIT_DURATION': '10', 'CONSECUTIVE_FAIL_WINDOWS': '1'},
+                    [], root, 'gst', 15)
+            with open(os.path.join(root, stream_density.LATENCY_SAMPLES_FILENAME)) as log:
+                record = json.loads(log.readline())
+            self.assertEqual(record['startup_seconds'], 145)
+            self.assertEqual(record['duration_seconds'], 100)
+            self.assertEqual(elapsed, 255)
+            self.assertEqual(list(record['sample_counts'].values()), [100, 100])
+            self.assertEqual(record['stream_fps'], {'pipeline_stream0': 10, 'pipeline_stream1': 10})
+            self.assertEqual(record['reason'], 'below_target_fps')
 
     def test_calculate_multi_stream_fps_success(self):
         samples = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
@@ -524,7 +554,7 @@ class Testing(unittest.TestCase):
                 patch('stream_density.check_can_add_pipelines', return_value=True), \
                 patch('stream_density.benchmark.docker_compose_containers'), \
                 patch('stream_density.time.sleep'), \
-                patch('stream_density.check_non_empty_result_logs'), \
+                patch('stream_density.wait_for_streams'), \
                 patch('stream_density.collect_measurement_window',
                       return_value=({}, {}, 100.0, {'pipeline_stream0.log': 100}, True)), \
                 patch('stream_density.calculate_multi_stream_fps', side_effect=responses) as calculate, \
@@ -582,7 +612,7 @@ class Testing(unittest.TestCase):
                 second_log: os.path.getsize(second_log),
             }
             counts, expected_count = stream_density.count_measurement_samples(
-                2, test_results_dir, 'gst', {}, end_offsets)
+                2, test_results_dir, 'gst', {first_log: 0, second_log: 0}, end_offsets)
 
         self.assertEqual(expected_count, 2)
         self.assertEqual(sorted(counts.values()), [99, 100])
@@ -931,7 +961,7 @@ class Testing(unittest.TestCase):
     @patch('stream_density.snapshot_stream_log_offsets', return_value={})
     @patch('stream_density.check_can_add_pipelines', return_value=True)
     @patch('stream_density.measure_pipeline_memory', return_value=100.0)
-    @patch('stream_density.check_non_empty_result_logs')
+    @patch('stream_density.wait_for_streams')
     @patch('stream_density.clean_up_pipeline_logs')
     def test_pipeline_iterations(
         self,
@@ -1092,7 +1122,7 @@ class Testing(unittest.TestCase):
                       **can_add_kwargs) as can_add_mock, \
                 patch('stream_density.benchmark.docker_compose_containers') as compose, \
                 patch('stream_density.time.sleep'), \
-                patch('stream_density.check_non_empty_result_logs',
+                patch('stream_density.wait_for_streams',
                       side_effect=logs_side_effect), \
                 patch('stream_density.collect_measurement_window',
                       side_effect=window_results) as collect, \
@@ -1176,7 +1206,8 @@ class Testing(unittest.TestCase):
         fps = [self.PASS_FPS, self.PASS_FPS, self.FAIL_FPS, self.PASS_FPS]
         result, _, _, output = self._run_iterations_with_windows(windows, fps)
 
-        self.assertEqual(result, (1, stream_density.STATUS_PASS, 1, None))
+        self.assertEqual(result[:3], (1, stream_density.STATUS_PASS, 1))
+        self.assertIn('FPS limit not established', result[3])
         self.assertIn('Inconclusive interval at 2 lane(s) counted as a '
                       'failing interval (1/1)', output)
         self.assertIn(
@@ -1246,10 +1277,11 @@ class Testing(unittest.TestCase):
                 env_overrides={'PIPELINE_INC': '2',
                                'CONSECUTIVE_FAIL_WINDOWS': '2',
                                'CONSECUTIVE_PASS_WINDOWS': '2'},
-                logs_side_effect=[None, ValueError('logs empty'),
-                                  ValueError('logs empty'), None, None]))
+                logs_side_effect=[None, TimeoutError('logs empty'),
+                                  TimeoutError('logs empty'), None, None]))
 
-        self.assertEqual(result, (2, stream_density.STATUS_PASS, 1, None))
+        self.assertEqual(result[:3], (2, stream_density.STATUS_PASS, 1))
+        self.assertIn('FPS limit not established', result[3])
         self.assertEqual(collect_calls, 3)
         # Lane counts started: 1, 3, 3, 2, 2 (each is one down/up pair).
         self.assertEqual(compose_calls, 5 * 2)
@@ -1262,7 +1294,7 @@ class Testing(unittest.TestCase):
                       'as a failing interval (2/2)', output)
         self.assertIn('INFO: Stepping down from 3 to 2 lane(s)', output)
         self.assertNotIn('returning to the last passing count', output)
-        self.assertNotIn('INFO: Note:', output)
+        self.assertIn('INFO: Note: Pipeline-logs-not-ready', output)
 
     def test_logs_not_ready_on_ramp_up_reaches_last_passing_density(self):
         # 1 passes; jump to 3; logs not ready at 3, 2 fails FPS, then the
@@ -1271,7 +1303,7 @@ class Testing(unittest.TestCase):
             [self.ENOUGH] * 3,
             [self.PASS_FPS, self.FAIL_FPS, self.PASS_FPS],
             env_overrides={'PIPELINE_INC': '2'},
-            logs_side_effect=[None, ValueError('logs empty'), None, None])
+            logs_side_effect=[None, TimeoutError('logs empty'), None, None])
 
         self.assertEqual(result, (1, stream_density.STATUS_PASS, 1, None))
         self.assertIn('Stepping down from 3 to 2 lane(s)', output)
@@ -1284,9 +1316,10 @@ class Testing(unittest.TestCase):
         result, collect_calls, _, output = self._run_iterations_with_windows(
             [self.ENOUGH] * 4,
             [self.PASS_FPS, self.PASS_FPS, self.FAIL_FPS, self.PASS_FPS],
-            logs_side_effect=[None, None, None, ValueError('logs empty'), None])
+            logs_side_effect=[None, None, None, TimeoutError('logs empty'), None])
 
-        self.assertEqual(result, (1, stream_density.STATUS_PASS, 1, None))
+        self.assertEqual(result[:3], (1, stream_density.STATUS_PASS, 1))
+        self.assertIn('FPS limit not established', result[3])
         self.assertEqual(collect_calls, 4)
         self.assertIn('Pipeline-logs-not-ready interval at 2 lane(s) counted '
                       'as a failing interval (1/1)', output)
