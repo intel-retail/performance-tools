@@ -33,6 +33,25 @@ python benchmark-scripts/benchmark.py \
 	--target_device GPU.1
 ```
 
+## Stream density measurement window
+
+For each lane count and confirmation attempt, `stream_density.py` waits up
+to 300 seconds after Compose starts for a new, complete FPS sample from
+every generated stream. A CSV header or a previous attempt's samples do
+not count. Only then does the common `--init_duration` warmup begin.
+
+FPS and latency use fresh log offsets after warmup. The measurement lasts
+at least `--measurement_window_seconds` (default 100 seconds) and extends
+up to twice that duration to collect at least 100 samples per stream.
+For example, 145 seconds of startup and 10 seconds of warmup leave the
+full 100–200 seconds for measurement. Compare runs with identical settings.
+
+Interval records in `stream_density_latency_samples.jsonl` separate
+`startup_seconds` from measured `duration_seconds` and include per-log
+`sample_counts`. `startup_timeout` and `sample_timeout` are inconclusive:
+they still trigger the normal retry/step-down policy but do not establish
+a throughput limit. `below_target_fps` indicates a measured throughput miss.
+
 ## Stream Density Comparison Report
 
 Combine saved stream-density runs into one offline HTML report with embedded

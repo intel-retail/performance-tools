@@ -37,6 +37,7 @@ MEASUREMENT_WINDOW_SECONDS_KEY = "MEASUREMENT_WINDOW_SECONDS"
 DEFAULT_MEASUREMENT_WINDOW_SECONDS = 100
 MIN_SAMPLES_PER_STREAM = 100
 MEASUREMENT_SAMPLE_POLL_SECONDS = 1
+STREAM_READY_TIMEOUT_SECONDS = 300
 LATENCY_SAMPLES_FILENAME = "stream_density_latency_samples.jsonl"
 STATUS_PASS = "pass"
 STATUS_FAIL = "fail"
@@ -517,43 +518,64 @@ def clean_up_pipeline_logs(results_dir, preserve_latency_samples=False):
         print('INFO: no match files to clean up')
 
 
-def check_non_empty_result_logs(num_pipelines, results_dir,
-                                container_name, max_retries=5):
-    '''
-    checks the current non-empty pipeline log files with some
-    retries upto max_retires if file not exists or empty
-    Args:
-        num_pipelines: number of currently running pipelines
-        container_name: the name of the container to match in log files,
-                        expected to be part of the filename pattern
-                        after the underscore (_)
-        results_dir: directory holding the benchmark results
-        max_retries: maximum number of retires, default 5 retires
-    '''
-    retry = 0
+def snapshot_fps_logs(results_dir, container_name):
+    """Capture existing logs before compose up, even before pipeline.sh exists."""
+    pattern = os.path.join(results_dir, f'pipeline_stream[0-9]*_*_{container_name}.log')
+    return {path: os.stat(path) for path in glob.glob(pattern)}
+
+
+def wait_for_streams(num_pipelines, results_dir, container_name, previous,
+                     timeout=STREAM_READY_TIMEOUT_SECONDS):
+    """Wait for fresh, complete FPS records, not files or CSV headers."""
+    start = time.monotonic()
+    ready = {}
+    last_progress = None
     while True:
-        if retry >= max_retries:
-            raise ValueError(
-                f"""ERROR: cannot find all pipeline log files
-                    after max retries: {max_retries},
-                    pipelines may have been failed...""")
-        print("INFO: checking presence of all pipeline log files... " +
-              "retry: {}".format(retry))
-        matching_files = glob.glob(os.path.join(
-            results_dir, f'pipeline*_{container_name}*.log'))
-        matching_files = filter_logs_for_current_timestamp(matching_files)
-        if len(matching_files) >= num_pipelines and all([
-              os.path.isfile(file) and os.path.getsize(file) > 0
-              for file in matching_files]):
-            print(
-                f'INFO: found all non-empty log files for container name '
-                f'{container_name}')
-            break
-        else:
-            # some log files still empty or not found, retry it
-            print('INFO: still having some missing or empty log files')
-            retry += 1
-            time.sleep(1)
+        expected = get_pipeline_stream_count()
+        logs = snapshot_fps_logs(results_dir, container_name)
+        candidates = {}
+        for path in logs:
+            match = re.match(r'pipeline_stream(\d+)_', os.path.basename(path))
+            if not match:
+                continue
+            index = int(match[1])
+            candidates.setdefault(index, []).append(path)
+
+        pending = []
+        for index in range(expected):
+            paths = candidates.get(index)
+            if not paths:
+                pending.append(index)
+                continue
+            if len(paths) > 1:
+                paths = filter_logs_for_current_timestamp(paths)
+            path = max(paths, key=lambda p: logs[p].st_mtime)
+            current = logs[path]
+            old = previous.get(path)
+            if old and (not os.path.samestat(old, current) or current.st_size < old.st_size):
+                del previous[path]
+                old = None
+            seen = ready.get(path)
+            if seen and os.path.samestat(seen, current) and current.st_size >= seen.st_size:
+                continue
+            offset = old.st_size if old else 0
+            if extract_fps_samples(path, offset, current.st_size):
+                ready[path] = current
+            else:
+                pending.append(index)
+
+        elapsed = time.monotonic() - start
+        progress = (expected - len(pending), expected)
+        if progress != last_progress:
+            print(f"INFO: FPS streams ready: {progress[0]}/{expected} after {elapsed:.1f} s")
+            last_progress = progress
+        if expected >= num_pipelines and not pending:
+            return
+        if elapsed >= timeout:
+            raise TimeoutError(
+                f"Startup timeout after {elapsed:.1f} s for {num_pipelines} lane(s): "
+                f"{expected} expected streams, pending indices: {pending}")
+        time.sleep(min(MEASUREMENT_SAMPLE_POLL_SECONDS, timeout - elapsed))
 
 
 def get_latest_pipeline_logs(num_pipelines, pipeline_log_files):
@@ -582,12 +604,11 @@ def get_latest_pipeline_logs(num_pipelines, pipeline_log_files):
 
 def extract_fps_samples(file_path, start_offset=0, end_offset=None):
     """Extract (FPS, seconds) samples within an optional byte range."""
-    with open(file_path, "r") as file:
-        if start_offset:
+    if end_offset is not None:
+        lines = _read_complete_log_lines(file_path, start_offset, end_offset)
+    else:
+        with open(file_path, "r") as file:
             file.seek(start_offset)
-        if end_offset is not None:
-            lines = file.read(max(0, end_offset - start_offset)).splitlines()
-        else:
             lines = file.readlines()
 
     samples = []
@@ -1160,29 +1181,29 @@ def run_pipeline_iterations(
         time.sleep(15)  # Allow kernel to reclaim cgroup memory and shared memory
 
         env_vars["PIPELINE_COUNT"] = str(num_pipelines)
+        previous_logs = snapshot_fps_logs(results_dir, container_name)
         print(f"INFO: Starting num. of pipelines: {num_pipelines}")
         benchmark.docker_compose_containers(
             "up", compose_files=compose_files,
             compose_post_args="-d", env_vars=env_vars)
-        print(f"INFO: waiting for warmup period ({INIT_DURATION} s)...")
-        time.sleep(INIT_DURATION)
-        
-        # note: before reading the pipeline log files
-        # we want to give pipelines some time as the log files
-        # producing could be lagging behind...
+        window_number += 1
+        startup_start = time.monotonic()
         try:
-            check_non_empty_result_logs(
-                num_pipelines, results_dir, container_name, 50)
+            wait_for_streams(num_pipelines, results_dir, container_name, previous_logs)
             logs_ready = True
-        except ValueError as e:
+        except TimeoutError as e:
             print(f"ERROR: {e}")
             logs_ready = False
+        startup_seconds = time.monotonic() - startup_start
 
         # Only samples produced during the measurement interval feed the
         # decision. An interval without enough samples (inconclusive), or
         # without ready logs, counts as a failing interval.
         invalid_reason = None
         if logs_ready:
+            print(f"INFO: All streams ready after {startup_seconds:.1f} s; "
+                  f"starting warmup ({INIT_DURATION} s)...")
+            time.sleep(INIT_DURATION)
             hardware_start = snapshot_hardware_logs(results_dir)
             (window_start_offsets, window_end_offsets,
              actual_measurement_seconds, sample_counts,
@@ -1190,13 +1211,13 @@ def run_pipeline_iterations(
                 num_pipelines, results_dir, container_name,
                 measurement_window_seconds)
             hardware_end = snapshot_hardware_logs(results_dir)
-            window_number += 1
             if not enough_samples:
                 invalid_reason = "Inconclusive"
                 save_measurement_interval(
                     results_dir, container_name, num_pipelines,
                     window_number, "inconclusive", {},
-                    actual_measurement_seconds)
+                    actual_measurement_seconds, startup_seconds=startup_seconds,
+                    reason="sample_timeout", sample_counts=sample_counts)
                 print(
                     "INFO: INCONCLUSIVE: Measurement interval did not collect "
                     f"{MIN_SAMPLES_PER_STREAM} samples from every pipeline log "
@@ -1206,6 +1227,10 @@ def run_pipeline_iterations(
                     print(f"  {os.path.basename(log_file)}: {count} samples")
         else:
             invalid_reason = "Pipeline-logs-not-ready"
+            save_measurement_interval(
+                results_dir, container_name, num_pipelines, window_number,
+                "inconclusive", {}, 0, startup_seconds=startup_seconds,
+                reason="startup_timeout")
 
         if invalid_reason:
             pass_window_count = 0
@@ -1221,11 +1246,15 @@ def run_pipeline_iterations(
                     f"INFO: Holding pipeline count at {num_pipelines} "
                     f"for another interval.")
             elif num_pipelines <= 1:
+                limit_note = f"{invalid_reason} at 1 lane; no confirmed measurement"
                 print(
                     f"INFO: Already at 1 lane after {consecutive_fail_windows} "
                     f"consecutive failing or inconclusive interval(s); stopping.")
                 break
             else:
+                limit_pipelines = num_pipelines - 1
+                limit_reason = (f"{invalid_reason} at {num_pipelines} lane(s); "
+                                "FPS limit not established")
                 fail_window_count = 0
                 in_decrement = True
                 increments = -1
@@ -1266,7 +1295,9 @@ def run_pipeline_iterations(
         save_measurement_interval(
             results_dir, container_name, num_pipelines, window_number,
             STATUS_PASS if all_streams_meet_target else STATUS_FAIL,
-            stream_fps_dict, actual_measurement_seconds)
+            stream_fps_dict, actual_measurement_seconds,
+            startup_seconds=startup_seconds, sample_counts=sample_counts,
+            reason=None if all_streams_meet_target else "below_target_fps")
         latency_samples_by_stream = extract_window_latency_samples(
             results_dir, container_name,
             window_start_offsets, window_end_offsets)
@@ -1669,13 +1700,17 @@ def extract_window_latency_samples(results_dir, container_name,
 
 
 def save_measurement_interval(results_dir, container_name, lane_count,
-                              interval_id, status, stream_fps, duration_seconds):
+                              interval_id, status, stream_fps, duration_seconds,
+                              *, startup_seconds=None, reason=None, sample_counts=None):
     """Append interval history separately from final confirmed latency samples."""
     os.makedirs(results_dir, exist_ok=True)
     record = {
         "record_type": "measurement_interval", "container_name": container_name,
         "lane_count": lane_count, "interval_id": interval_id, "status": status,
         "stream_fps": dict(stream_fps), "duration_seconds": duration_seconds,
+        "startup_seconds": startup_seconds, "reason": reason,
+        "sample_counts": {os.path.basename(path): count
+                          for path, count in (sample_counts or {}).items()},
         "recorded_at": datetime.now().astimezone().isoformat(),
     }
     with open(os.path.join(results_dir, LATENCY_SAMPLES_FILENAME), "a",
@@ -1738,7 +1773,7 @@ def count_measurement_samples(num_pipelines, results_dir, container_name,
             try:
                 start_offset = start_offsets.get(pipeline_file, 0)
                 end_offset = end_offsets.get(pipeline_file)
-                if end_offset is None:
+                if end_offset is None or pipeline_file not in start_offsets:
                     sample_counts[pipeline_file] = 0
                     continue
                 samples = extract_numeric_fps(
