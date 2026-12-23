@@ -132,7 +132,7 @@ class CollectVlmLoggerMetricsTest(BenchmarkTempDirTest):
             [500, 600],
         )
 
-    def test_since_ms_excludes_warmup_turns(self):
+    def test_measured_window_excludes_warmup_and_late_turns(self):
         self.write_log(
             "vlm_application_metrics_0.txt",
             [
@@ -140,9 +140,11 @@ class CollectVlmLoggerMetricsTest(BenchmarkTempDirTest):
                 _event_line("stream0", "end", 1900),
                 _event_line("stream0", "start", 5000),
                 _event_line("stream0", "end", 5400),
+                _event_line("stream0", "start", 5500),
+                _event_line("stream0", "end", 6100),
             ],
         )
-        metrics = self.make().collect_vlm_logger_metrics(since_ms=4000)
+        metrics = self.make().collect_vlm_logger_metrics(since_ms=4000, until_ms=6000)
         self.assertEqual(metrics["total_transactions"], 1)
         self.assertEqual(metrics["transactions"][0]["latency_ms"], 400)
 
@@ -877,6 +879,7 @@ class RunEndToEndTest(BenchmarkTempDirTest):
     def setUp(self):
         super().setUp()
         self.made = []
+        self.clock = time.time()
 
     def _fake_run(self, cmd, **kwargs):
         self.made.append(cmd)
@@ -894,6 +897,7 @@ class RunEndToEndTest(BenchmarkTempDirTest):
                     f.write(
                         _event_line("kiosk-voice", "end", now + i * 10 + 700)
                     )
+            self.clock += 0.72
             with open(
                 os.path.join(self.results_dir, label + ".json"), "w"
             ) as f:
@@ -923,6 +927,8 @@ class RunEndToEndTest(BenchmarkTempDirTest):
         )
         params.update(kwargs)
         with mock.patch.object(
+            v2v.time, "time", side_effect=lambda: self.clock
+        ), mock.patch.object(
             v2v.subprocess, "run", side_effect=self._fake_run
         ), mock.patch.object(
             v2v.urllib.request, "urlopen", return_value=_FakeResponse()

@@ -119,6 +119,11 @@ Unlike the vision benchmarks it is **run-count based rather than duration
 based**, because a voice turn is a discrete request/response rather than a
 continuously churning stream.
 
+`SWEEPING-START` and `SWEEPING-STOP` bracket the measured voice turns,
+excluding the discarded warmup and subsequent diagnostics. Use the printed
+timestamps for hardware metrics rather than adding a second pair of markers
+around the entire benchmark.
+
 ### Requirements
 
 This orchestrator drives an application repository it does not contain. The

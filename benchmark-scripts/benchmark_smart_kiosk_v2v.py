@@ -604,7 +604,7 @@ class SmartKioskV2VBenchmark:
     # Collection
     # ------------------------------------------------------------------
     def collect_vlm_logger_metrics(
-        self, since_ms: Optional[int] = None
+        self, since_ms: Optional[int] = None, until_ms: Optional[int] = None
     ) -> Dict:
         """Parse vlm_application_metrics_*.txt into latency stats.
 
@@ -619,6 +619,7 @@ class SmartKioskV2VBenchmark:
         process and log file as the measured run that follows it. Passing the
         wall-clock instant the measured run started isolates its turns
         without needing to touch (or be able to rotate) that file.
+        ``until_ms`` excludes events recorded after the measured run.
         """
         metrics: Dict = {
             "total_transactions": 0,
@@ -666,6 +667,8 @@ class SmartKioskV2VBenchmark:
                     if parsed is None:
                         continue
                     unique_id, event, timestamp = parsed
+                    if until_ms is not None and timestamp > until_ms:
+                        continue
                     events[unique_id].append(
                         {"event": event, "timestamp_ms": timestamp}
                     )
@@ -1025,6 +1028,8 @@ class SmartKioskV2VBenchmark:
             # stamped before it, which isolates the measured turns without
             # ever touching the file kiosk-core has open.
             measured_run_started_ms = int(time.time() * 1000)
+            start = datetime.fromtimestamp(measured_run_started_ms / 1000).astimezone()
+            print(f"SWEEPING-START: {start.isoformat()}")
 
             print(f"\n--- Measured run ({runs} run(s)) ---")
             rc = self.run_benchmark_script(
@@ -1037,6 +1042,8 @@ class SmartKioskV2VBenchmark:
             # Stamped before any diagnostics so the window covers only the
             # measured turns, not up to DIAGNOSTICS_TIMEOUT of collection.
             measured_run_ended_ms = int(time.time() * 1000)
+            end = datetime.fromtimestamp(measured_run_ended_ms / 1000).astimezone()
+            print(f"SWEEPING-STOP: {end.isoformat()}")
             if rc != 0:
                 self.collect_failure_diagnostics(
                     f"measured run exited with code {rc}"
@@ -1052,7 +1059,7 @@ class SmartKioskV2VBenchmark:
             )
 
             vlm = self.collect_vlm_logger_metrics(
-                since_ms=measured_run_started_ms
+                since_ms=measured_run_started_ms, until_ms=measured_run_ended_ms
             )
             report = self.collect_benchmark_report(
                 label, not_before_ms=measured_run_started_ms
