@@ -335,6 +335,89 @@ class RunStatusTest(unittest.TestCase):
         self.assertIn("Camera_02", it["status_reason"])
         self.assertEqual(it["per_camera"]["Camera_02"]["startup_count"], 1)
 
+    def _experimental_run(self, vlm_samples, verified=True, **api):
+        alerts = _alerts([])
+        alerts.update(available=True, truncated=False)
+        alerts.update(api)
+        with mock.patch.object(psd, "_camera_02_frames", return_value=[]), \
+                mock.patch.object(psd, "_frame_coverage", return_value={"verified": verified}), \
+                mock.patch.object(psd.time, "sleep"):
+            results, _ = self._run([{"vlm": _source(vlm_samples, steady_ms=10000), "alerts": alerts}],
+                                   camera_02_policy="verify_frames", measure_duration=120, max_iterations=1)
+        return results["iterations"][0]
+
+    def test_verified_background_camera_does_not_add_zero_latency(self):
+        it = self._experimental_run([_sample("Camera_01", 20000, 300), _sample("Camera_02", 1000, 700)])
+        self.assertEqual(it["status"], psd.STATUS_PASS)
+        self.assertEqual(it["latency_ms"], 300)
+        self.assertTrue(it["raw_metrics"]["camera_02_health"]["verified_no_event"])
+        self.assertIsNone(it["per_camera"]["Camera_02"]["value_ms"])
+
+    def test_no_event_requires_frame_and_alert_evidence(self):
+        incomplete = psd._summarise_alerts([{"camera_id": "Camera_02"}], 0, 0)
+        for option in ({"verified": False}, {"available": False}, {"truncated": True}, incomplete,
+                       {"ids": _alerts([_sample("Camera_02", 20000, 250)])["ids"]}):
+            with self.subTest(option=option):
+                it = self._experimental_run([_sample("Camera_01", 20000, 300)], **option)
+                self.assertEqual(it["status"], psd.STATUS_INVALID)
+
+    def test_final_snapshot_checks_the_requested_limit_before_exempting_camera(self):
+        bench = psd.StreamDensityBenchmark.__new__(psd.StreamDensityBenchmark)
+        since = psd.datetime(2026, 1, 1, tzinfo=psd.UTC)
+        steady = since.replace(second=10)
+        end = steady.replace(minute=2)
+        startup = {"timestamp": "2026-01-01T00:00:01Z",
+                   "dispatched_at": "2026-01-01T00:00:02Z", "camera_id": "Camera_01"}
+        for policy, count, limit, truncated in [
+            ("strict", 200, 200, True), ("verify_frames", 201, 500, False),
+            ("verify_frames", 500, 500, True),
+        ]:
+            with self.subTest(policy=policy, count=count):
+                bench.config = psd.BenchmarkConfig(camera_02_policy=policy)
+                with mock.patch.object(bench, "_read_vlm_metrics_files", return_value={}), \
+                        mock.patch.object(psd, "_fetch_alerts_api", return_value=[startup] * count) as fetch:
+                    raw = bench._collect_raw_metrics(since, steady, end)
+                fetch.assert_called_once_with(limit=limit)
+                self.assertEqual(raw["alerts"]["truncated"], truncated)
+                if policy == "verify_frames":
+                    raw["camera_02_health"] = {"verified": True}
+                    self.assertEqual(psd._verified_no_event(raw), not truncated)
+
+    def test_monitor_counts_only_timestamped_camera_02_frames(self):
+        with mock.patch.object(psd.subprocess, "Popen") as popen:
+            proc = popen.return_value.__enter__.return_value
+            proc.returncode = 27
+            proc.stdout = [b'{"id":"Camera_020","timestamp":"2026-01-01T00:00:00Z"}',
+                           b'{"id":"Camera_02","timestamp":"bad"}',
+                           b'{"id":"Camera_02","timestamp":"2026-01-01T00:00:01Z"}']
+            frames = psd._camera_02_frames(5)
+        self.assertEqual([ts for ts, _ in frames], [1767225601000])
+
+    def test_auxiliary_latency_still_counts_and_scaled_camera_is_required(self):
+        aux = _sample("Camera_02", 20000, 4500)
+        it = self._experimental_run([_sample("Camera_01", 20000, 300), aux])
+        self.assertEqual(it["status"], psd.STATUS_FAIL)
+        self.assertEqual(it["latency_ms"], 4500)
+        self.assertEqual(self._experimental_run([aux])["status"], psd.STATUS_INVALID)
+
+    def test_frame_coverage_distinguishes_delivery_delay_and_window_edges(self):
+        health = psd._frame_coverage([(1000, 1100), (5000, 6726), (9000, 9100)], 0, 10000)
+        self.assertFalse(health["verified"])
+        self.assertEqual((health["receipt_gap_ms"], health["receipt_gap_at"]), (5626, "internal"))
+        self.assertEqual(health["capture_gap_ms"], 4000)
+        health = psd._frame_coverage([(4000, 5000), (5000, 6000)], 0, 10000)
+        self.assertTrue(health["verified"])
+        self.assertEqual((health["capture_gap_ms"], health["capture_gap_at"]), (5000, "trailing"))
+        self.assertEqual((health["receipt_gap_ms"], health["receipt_gap_at"]), (5000, "leading"))
+
+    def test_frame_coverage_rejects_gaps_stale_replay_and_late_arrivals(self):
+        frames = [(1000, 1200), (5000, 5200), (9000, 9200)]
+        self.assertTrue(psd._frame_coverage(frames, 0, 10000)["verified"])
+        for broken in ([], frames[:1] * 10, frames[::2], [(-1000, 0), (5100, 5200)],
+                       [(1000, 1200), (5000, 8800), (9000, 9200)],
+                       [(1000, 1200), (4900, 5100), (9000, 10000)]):
+            self.assertFalse(psd._frame_coverage(broken, 0, 10000)["verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

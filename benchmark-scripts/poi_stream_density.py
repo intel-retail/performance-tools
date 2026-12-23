@@ -12,8 +12,21 @@ POI only provides raw data via files and APIs.
 
 In steady_state with all_cameras, wait for a fresh alert from each scaled
 camera under one deadline before stabilisation. Measure for --measure_duration
-and exclude events completed during report collection. A previously active
-camera cannot silently drop out of the measured window.
+and exclude events completed during report collection. The default strict
+policy requires every previously active camera, including startup-only ones.
+
+Experimental: set POI_CAMERA_02_POLICY=verify_frames before running make
+or pass --camera_02_policy verify_frames with steady_state and all_cameras.
+Only an unscaled Camera_02 may report no event. Neither VLM nor alerts may
+have a measured sample for it, and the alerts snapshot must be available
+and complete. A full 500-alert response cannot establish absence of events.
+
+The storewide-lp-broker-1 container must provide mosquitto_sub. At least two
+distinct post-inference frames on scenescape/data/camera/Camera_02 must cover
+the window with no capture or receipt gap over five seconds, including both
+edges. This experimental threshold does not establish matching accuracy.
+See camera_02_health in raw/iterNN/latency_samples.json for gap locations.
+Verified absence contributes no zero latency. Measured samples still count.
 """
 
 import argparse
@@ -28,6 +41,8 @@ import subprocess
 import sys
 import time
 import psutil
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, UTC
 from dataclasses import dataclass, asdict
 from typing import Dict, Iterable, List, Optional, Any
@@ -63,6 +78,7 @@ class BenchmarkConfig:
     # Only VLM samples from this application are POI measurements; other
     # applications' metrics files may sit in the same directories.
     vlm_application: str = "Person-of-Interest"
+    camera_02_policy: str = "strict"
 
 
 STATUS_PASS = "PASS"
@@ -73,6 +89,7 @@ STATUS_INVALID = "INVALID"
 AGGREGATE_VLM_ID = "person-of-interest"
 ALERTS_API_URL = "http://localhost:8000/api/v1/alerts"
 ALERTS_API_LIMIT = 200
+ALERTS_API_MAX_LIMIT = 500  # POI backend caps GET /api/v1/alerts at 500.
 
 
 @dataclass
@@ -133,6 +150,11 @@ class StreamDensityBenchmark:
     
     def run(self) -> Dict[str, Any]:
         """Execute benchmark - makes all scaling decisions"""
+        monitor = self.config.camera_02_policy == "verify_frames"
+        if monitor and (self.config.latency_window != "steady_state"
+                        or self.config.latency_scope != "all_cameras"
+                        or self.config.measure_duration <= 0):
+            raise ValueError("verify_frames requires steady_state, all_cameras and a positive measurement duration")
         self._print_header()
         
         results = {
@@ -215,36 +237,38 @@ class StreamDensityBenchmark:
             # samples; only later samples count toward a steady-state KPI.
             steady_start = datetime.now(UTC) if steady_state else None
             print(f"SWEEPING-START: {(steady_start or iteration_start).astimezone().isoformat()}")
-            if steady_state and got_alert and self.config.measure_duration > 0:
-                logger.info(
-                    "Collecting steady-state samples for %ds", self.config.measure_duration
-                )
-                time.sleep(self.config.measure_duration)
-            measurement_end = datetime.now(UTC)
-            
-            # ================================================================
-            # METRICS COLLECTION & LATENCY CALCULATION (IN PERFORMANCE TOOLS)
-            # ================================================================
-            
-            # Read raw metrics files written by POI
-            raw_metrics = self._collect_raw_metrics(iteration_start, steady_start, measurement_end)
+            with (ThreadPoolExecutor(max_workers=1) if monitor else nullcontext()) as pool:
+                if pool is not None:
+                    frames = pool.submit(_camera_02_frames, self.config.measure_duration)
+                if steady_state and got_alert and self.config.measure_duration > 0:
+                    logger.info("Collecting steady-state samples for %ds", self.config.measure_duration)
+                    time.sleep(self.config.measure_duration)
+                measurement_end = datetime.now(UTC)
+                raw_metrics = self._collect_raw_metrics(iteration_start, steady_start, measurement_end)
+                if pool is not None:
+                    raw_metrics["camera_02_health"] = _frame_coverage(
+                        frames.result(), _to_epoch_ms(steady_start), _to_epoch_ms(measurement_end))
+            scaled = self._expected_cameras(num_scenes)
+            active_cameras.update(scaled)
+            active_cameras.update(_cameras_with_samples(raw_metrics))
+            required = active_cameras.copy()
+            if monitor and "Camera_02" not in scaled:
+                if _verified_no_event(raw_metrics):
+                    required.discard("Camera_02")
+                else:
+                    required.add("Camera_02")
             raw_dir = self._save_raw_evidence(iteration, raw_metrics)
 
             # Save alert thumbnails for this iteration (best-effort).
             _save_alert_thumbnails(self.config.results_dir, iteration=iteration, since=iteration_start)
             
             # Calculate latency from raw metrics (PURE PERFORMANCE TOOLS LOGIC)
-            # Every camera running at this density must have KPI samples:
-            # all scaled cameras, plus any camera seen earlier or seen only
-            # during this iteration's start-up.
-            active_cameras.update(self._expected_cameras(num_scenes))
-            active_cameras.update(_cameras_with_samples(raw_metrics))
             selection = self._calculate_latency_from_metrics(
                 raw_metrics, 
                 component_filter=new_component,
                 metric_type=self.config.latency_metric,
                 scope=self.config.latency_scope,
-                required_cameras=active_cameras,
+                required_cameras=required,
             )
             status, status_reason = _determine_status(
                 selection, got_alert, new_component, self.config.target_latency_ms
@@ -356,8 +380,10 @@ class StreamDensityBenchmark:
         raw_metrics['vlm'] = self._read_vlm_metrics_files(since_ms, steady_ms, end_ms)
         
         # Read alerts API (provided by POI)
-        alerts_payload = _fetch_alerts_api()
-        raw_metrics['alerts'] = _summarise_alerts(alerts_payload, since_ms, steady_ms, end_ms)
+        limit = (ALERTS_API_MAX_LIMIT if self.config.camera_02_policy == "verify_frames"
+                 else ALERTS_API_LIMIT)
+        alerts_payload = _fetch_alerts_api(limit=limit)
+        raw_metrics['alerts'] = _summarise_alerts(alerts_payload, since_ms, steady_ms, end_ms, limit=limit)
         raw_metrics['_alerts_payload'] = alerts_payload
         
         return raw_metrics
@@ -500,6 +526,8 @@ class StreamDensityBenchmark:
             with open(os.path.join(raw_dir, "latency_samples.json"), "w") as fh:
                 json.dump({
                     "window": raw_metrics.get("window"),
+                    **({"camera_02_health": raw_metrics["camera_02_health"]}
+                       if "camera_02_health" in raw_metrics else {}),
                     "vlm": raw_metrics.get("vlm", {}).get("samples"),
                     "alerts": raw_metrics.get("alerts", {}).get("samples"),
                 }, fh, indent=2)
@@ -983,7 +1011,7 @@ def _fetch_alerts_api(url: str = ALERTS_API_URL, limit: int = ALERTS_API_LIMIT) 
 
 def _summarise_alerts(
     alerts: Optional[list], since_ms: int, steady_ms: Optional[int],
-    end_ms: Optional[int] = None,
+    end_ms: Optional[int] = None, *, limit: int = ALERTS_API_LIMIT,
 ) -> Dict[str, Any]:
     """Alert counts and latency samples (dispatched_at - frame timestamp).
 
@@ -1003,21 +1031,28 @@ def _summarise_alerts(
         return _to_epoch_ms(dt)
 
     samples: List[Dict[str, Any]] = []
+    incomplete_camera_02 = False
     for alert in alerts:
         camera_id = (alert.get("match") or {}).get("camera_id") or alert.get("camera_id", "unknown")
         frame_ts = alert.get("timestamp", "")
         dispatched_ts = alert.get("dispatched_at", "")
         if not frame_ts or not dispatched_ts:
+            incomplete_camera_02 |= camera_id == "Camera_02"
             continue
         try:
             start, end = parse_ms(frame_ts), parse_ms(dispatched_ts)
         except (ValueError, TypeError) as e:
+            incomplete_camera_02 |= camera_id == "Camera_02"
             logger.debug("Failed to parse alert timestamps: %s", e)
             continue
+        if camera_id == "Camera_02" and end < start:
+            incomplete_camera_02 = True
         samples.append({"id": camera_id, "start_ms": start, "end_ms": end,
                         "latency_ms": float(end - start)})
 
     result = _bucket_samples(samples, since_ms, steady_ms, end_ms)
+    if incomplete_camera_02:
+        result["incomplete_camera_02"] = True
     by_camera: Dict[str, int] = {}
     for sample in result["samples"]:
         by_camera[sample["id"]] = by_camera.get(sample["id"], 0) + 1
@@ -1025,7 +1060,7 @@ def _summarise_alerts(
         "available": True,
         "total_alerts": len(result["samples"]),
         "alerts_by_camera": by_camera,
-        "truncated": len(alerts) >= ALERTS_API_LIMIT,
+        "truncated": len(alerts) >= limit,
     })
     return result
 
@@ -1046,6 +1081,74 @@ def _per_camera(data: Dict[str, Any], key: str) -> Dict[str, Dict[str, Any]]:
         for cam, v in (data.get("ids") or {}).items()
         if cam != AGGREGATE_VLM_ID
     }
+
+
+def _camera_02_frames(duration: int) -> List[tuple]:
+    """Keep only capture and receipt times, never MQTT payloads or images."""
+    cmd = ["timeout", str(duration + 4), "docker", "exec", "storewide-lp-broker-1",
+           "mosquitto_sub", "--quiet", "-R", "-W", str(duration), "-t", "scenescape/data/camera/Camera_02"]
+    frames = []
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as process:
+        for line in process.stdout:
+            received = _to_epoch_ms(datetime.now(UTC))
+            try:
+                data = json.loads(line)
+                if not isinstance(data, dict) or data.get("id") != "Camera_02":
+                    continue
+                timestamp = data.get("timestamp")
+                if not isinstance(timestamp, str):
+                    continue
+                captured = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if captured.tzinfo is not None:
+                frames.append((_to_epoch_ms(captured), received))
+    # mosquitto_sub returns MOSQ_ERR_TIMEOUT when its -W deadline expires.
+    if process.returncode not in (0, 27):
+        logger.error("Camera_02 MQTT monitor exited with status %s", process.returncode)
+        return []
+    return frames
+
+
+def _frame_coverage(frames: List[tuple], start: int, end: int) -> Dict[str, Any]:
+    last = last_received = start
+    count = 0
+    capture_gap = receipt_gap = 0
+    capture_at = receipt_at = "empty"
+    for captured, received in frames:
+        if not start <= captured <= received < end or (count and captured <= last):
+            continue
+        if captured - last > capture_gap:
+            capture_gap = captured - last
+            capture_at = "internal" if count else "leading"
+        if received - last_received > receipt_gap:
+            receipt_gap = received - last_received
+            receipt_at = "internal" if count else "leading"
+        count += 1
+        last = captured
+        last_received = received
+    if end - last > capture_gap:
+        capture_gap = end - last
+        capture_at = "trailing" if count else "empty"
+    if end - last_received > receipt_gap:
+        receipt_gap = end - last_received
+        receipt_at = "trailing" if count else "empty"
+    max_gap = max(capture_gap, receipt_gap)
+    return {"frames": count, "max_gap_ms": max_gap, "verified": count >= 2 and max_gap <= 5000,
+            "capture_gap_ms": capture_gap, "capture_gap_at": capture_at,
+            "receipt_gap_ms": receipt_gap, "receipt_gap_at": receipt_at}
+
+
+def _verified_no_event(raw: Dict[str, Any]) -> bool:
+    health = raw["camera_02_health"]
+    alerts = raw["alerts"]
+    measured = any(source.get("ids", {}).get("Camera_02", {}).get("measured", {}).get("count")
+                   for source in (raw["vlm"], alerts))
+    no_event = (not measured and health["verified"] and alerts["available"]
+                and not alerts["truncated"] and not alerts.get("incomplete_camera_02"))
+    health["verified_no_event"] = no_event
+    logger.info("Camera_02: %s", health)
+    return no_event
 
 
 def _cameras_with_samples(raw_metrics: Dict[str, Any]) -> set:
@@ -1212,8 +1315,13 @@ def main():
     parser.add_argument("--vlm_application", default="Person-of-Interest",
                         help="Only VLM samples with this application= value are used "
                              "(empty string disables the filter)")
+    parser.add_argument("--camera_02_policy", choices=["strict", "verify_frames"],
+                        default=os.environ.get("POI_CAMERA_02_POLICY", "strict"),
+                        help="Experimental: verify Camera_02 MQTT frame coverage for silent windows")
 
     args = parser.parse_args()
+    if args.camera_02_policy not in ("strict", "verify_frames"):
+        parser.error("Invalid POI_CAMERA_02_POLICY")
 
     config = BenchmarkConfig(
         target_latency_ms=args.target_latency_ms,
@@ -1231,6 +1339,7 @@ def main():
         measure_duration=args.measure_duration,
         latency_scope=args.latency_scope,
         vlm_application=args.vlm_application,
+        camera_02_policy=args.camera_02_policy,
     )
 
     benchmark = StreamDensityBenchmark(
