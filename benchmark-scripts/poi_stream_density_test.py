@@ -249,13 +249,32 @@ class RunStatusTest(unittest.TestCase):
             _reset_poi_state=lambda: None,
             _scale_poi=lambda n: None,
             _wait_for_alert_with_retry=lambda c, s: True,
-            _collect_raw_metrics=lambda since, steady: next(raws),
+            _wait_for_cameras=lambda cameras, since: None,
+            _collect_raw_metrics=lambda since, steady, end: next(raws),
             _save_raw_evidence=lambda i, raw: None,
             _print_header=lambda: None,
         ), mock.patch.object(psd, "_save_alert_thumbnails"), \
                 mock.patch.object(psd.psutil, "cpu_percent", return_value=1.0), \
                 mock.patch("builtins.print"):
             return bench.run(), tmp.name
+
+    def test_camera_barrier_requires_fresh_frames_from_each_camera(self):
+        bench = psd.StreamDensityBenchmark.__new__(psd.StreamDensityBenchmark)
+        bench.config = psd.BenchmarkConfig(max_alert_wait=6)
+        since = psd.datetime(2026, 1, 1, tzinfo=psd.UTC)
+        first = {"timestamp": "2026-01-01T00:00:00Z",
+                 "dispatched_at": "2026-01-01T00:00:01Z", "camera_id": "A"}
+        stale = dict(first, camera_id="B", timestamp="2025-12-31T23:59:59Z")
+        with mock.patch.object(psd, "_fetch_alerts_api",
+                               side_effect=[[first, stale], [dict(first, camera_id="B")]]), \
+                mock.patch.object(psd.time, "sleep") as sleep:
+            bench._wait_for_cameras({"A", "B"}, since)
+            sleep.assert_called_once_with(3)
+
+    def test_samples_completed_during_collection_are_excluded(self):
+        samples = [_sample("A", 1000, 100), _sample("A", 1050, 150)]
+        result = psd._bucket_samples(samples, 0, 1000, 1200)
+        self.assertEqual(result["ids"]["A"]["measured"]["max_ms"], 100)
 
     def test_invalid_iteration_invalidates_run(self):
         results, out_dir = self._run([
