@@ -232,6 +232,11 @@ class RunStatusTest(unittest.TestCase):
     """An INVALID iteration makes the run INVALID even after earlier passes."""
 
     def _run(self, raws, **config_overrides):
+        results, directory, _ = self._run_with_output(raws, **config_overrides)
+        return results, directory
+
+    def _run_with_output(self, raws, scaled=None, wait_for_cameras=None, memory_safe=None,
+                         clone_offset=0, **config_overrides):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         for name in ("benchmark_scale.py", "benchmark_alert.py", "benchmark_reset.py"):
@@ -242,25 +247,210 @@ class RunStatusTest(unittest.TestCase):
         params.update(config_overrides)
         bench = psd.StreamDensityBenchmark(psd.BenchmarkConfig(**params), tmp.name, tmp.name)
         raws = iter(raws)
+        scaled = scaled if scaled is not None else []
+        wait_for_cameras = wait_for_cameras or (lambda cameras, since: None)
         with mock.patch.multiple(
             bench,
-            _get_new_component_name=lambda n: f"Camera_01-{n}" if n > 1 else None,
-            _memory_safe=lambda: True,
+            _get_new_component_name=lambda n: f"Camera_01-{n + clone_offset}" if n > 1 else None,
+            _memory_safe=memory_safe or (lambda: True),
             _reset_poi_state=lambda: None,
-            _scale_poi=lambda n: None,
+            _scale_poi=lambda n: scaled.append(n),
             _wait_for_alert_with_retry=lambda c, s: True,
-            _collect_raw_metrics=lambda since, steady: next(raws),
+            _wait_for_cameras=wait_for_cameras,
+            _collect_raw_metrics=lambda since, steady, end: next(raws),
             _save_raw_evidence=lambda i, raw: None,
             _print_header=lambda: None,
         ), mock.patch.object(psd, "_save_alert_thumbnails"), \
                 mock.patch.object(psd.psutil, "cpu_percent", return_value=1.0), \
-                mock.patch("builtins.print"):
-            return bench.run(), tmp.name
+                mock.patch("builtins.print") as output:
+            return bench.run(), tmp.name, output
 
-    def test_invalid_iteration_invalidates_run(self):
+    def test_camera_barrier_requires_fresh_frames_from_each_camera(self):
+        bench = psd.StreamDensityBenchmark.__new__(psd.StreamDensityBenchmark)
+        bench.config = psd.BenchmarkConfig(max_alert_wait=6)
+        since = psd.datetime(2026, 1, 1, tzinfo=psd.UTC)
+        first = {"timestamp": "2026-01-01T00:00:00Z",
+                 "dispatched_at": "2026-01-01T00:00:01Z", "camera_id": "A"}
+        stale = dict(first, camera_id="B", timestamp="2025-12-31T23:59:59Z")
+        with mock.patch.object(psd, "_fetch_alerts_api",
+                               side_effect=[[first, stale], [dict(first, camera_id="B")]]), \
+                mock.patch.object(psd.time, "sleep") as sleep:
+            bench._wait_for_cameras({"A", "B"}, since)
+            sleep.assert_called_once_with(3)
+
+    def test_samples_completed_during_collection_are_excluded(self):
+        samples = [_sample("A", 1000, 100), _sample("A", 1050, 150)]
+        result = psd._bucket_samples(samples, 0, 1000, 1200)
+        self.assertEqual(result["ids"]["A"]["measured"]["max_ms"], 100)
+
+    def test_repeated_invalid_steps_down_and_confirms_two_fresh_passes(self):
+        good = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
+        missing = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
+        scaled = []
+        results, out_dir, output = self._run_with_output([
+            good, missing, missing, good, good,
+        ], scaled=scaled)
+
+        statuses = [it["status"] for it in results["iterations"]]
+        self.assertEqual(statuses, [psd.STATUS_PASS, psd.STATUS_INVALID,
+                                    psd.STATUS_INVALID, psd.STATUS_PASS, psd.STATUS_PASS])
+        self.assertEqual([it["num_scenes"] for it in results["iterations"]],
+                         [1, 2, 2, 1, 1])
+        self.assertEqual(scaled, [1, 2, 2, 1, 1])
+        self.assertEqual(results["status"], psd.STATUS_PASS)
+        self.assertFalse(results["performance_limit_established"])
+        self.assertEqual(results["failed_density"], 2)
+        self.assertTrue(results["recovery"]["confirmed"])
+        self.assertEqual(results["max_scenes"], 1)
+        self.assertEqual(
+            [call.args[0] for call in output.call_args_list
+             if call.args and str(call.args[0]).startswith("Recovery:")],
+            ["Recovery: CONFIRMED"],
+        )
+        lines = [str(call.args[0]) for call in output.call_args_list if call.args]
+        self.assertEqual(sum("Max Scenes:" in line for line in lines), 1)
+        self.assertGreater(lines.index("Recovery: CONFIRMED"),
+                           max(i for i, line in enumerate(lines) if "SWEEPING-STOP:" in line))
+        self.assertTrue(any(f.startswith("poi_stream_density_") for f in os.listdir(out_dir)))
+
+    def test_readiness_timeout_after_pass_uses_same_recovery_protocol(self):
+        good = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
+        waits = iter([None, psd.CameraReadinessTimeout({"Camera_01-2"}),
+                      psd.CameraReadinessTimeout({"Camera_01-2"}),
+                      None, None])
+
+        def wait(cameras, since):
+            outcome = next(waits)
+            if outcome:
+                raise outcome
+
+        results, _ = self._run([good, good, good, good, good],
+                                  wait_for_cameras=wait)
+        self.assertEqual([it["status"] for it in results["iterations"]],
+                         [psd.STATUS_PASS, psd.STATUS_INVALID, psd.STATUS_INVALID,
+                          psd.STATUS_PASS, psd.STATUS_PASS])
+        self.assertIn("startup timeout", results["limit_reason"])
+        self.assertTrue(results["recovery"]["confirmed"])
+
+    def test_memory_abort_after_pass_is_invalid(self):
+        raw = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
+        result, _ = self._run([raw], memory_safe=mock.Mock(side_effect=[True, False]))
+        self.assertEqual(result["status"], psd.STATUS_INVALID)
+        self.assertIn("memory threshold", result["status_reason"])
+
+    def test_non_positive_latency_on_retry_cannot_step_down(self):
+        first = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
+        retry = {"vlm": _source([_sample("Camera_01", 1000, 300),
+                                 _sample("Camera_01-2", 1000, 0)]), "alerts": _alerts([])}
+        result, _ = self._run([first, first, retry, first, first])
+        self.assertEqual(result["status"], psd.STATUS_INVALID)
+        self.assertFalse(result["recovery"]["confirmed"])
+
+    def test_persistent_timeout_only_stops_for_camera_required_at_next_level(self):
+        def raw(n):
+            cameras = ["Camera_01"] + [f"Camera_01-{i}" for i in range(2, n + 1)]
+            return {"vlm": _source([_sample(c, 1000, 300) for c in cameras]), "alerts": _alerts([])}
+
+        for missing in ("Camera_01", "Camera_01-2"):
+            with self.subTest(missing=missing):
+                waits = mock.Mock(side_effect=[None] * 3 + [
+                    psd.CameraReadinessTimeout({missing}) for _ in range(4)
+                ] + [None, None])
+                result, _ = self._run([raw(n) for n in (1, 2, 3, 4, 4, 3, 2, 1, 1)],
+                                      wait_for_cameras=waits, max_iterations=4)
+                if missing == "Camera_01":
+                    self.assertEqual(result["status"], psd.STATUS_INVALID)
+                    self.assertIn("persistent", result["limit_reason"])
+                    self.assertEqual(waits.call_count, 7)
+                else:
+                    self.assertTrue(result["recovery"]["confirmed"])
+                    self.assertEqual(result["max_scenes"], 1)
+
+    def test_failed_confirmation_steps_down_again_and_drops_removed_clones(self):
+        def raw(*cameras):
+            return {"vlm": _source([_sample(camera, 1000, 300)
+                                    for camera in cameras]), "alerts": _alerts([])}
+
+        results, _ = self._run([
+            raw("Camera_01"),
+            raw("Camera_01", "Camera_01-2"),
+            raw("Camera_01", "Camera_01-2"),  # density 3 misses Camera_01-3
+            raw("Camera_01", "Camera_01-2"),
+            raw("Camera_01"),                 # density 2 confirmation is invalid
+            raw("Camera_01"),
+            raw("Camera_01"),
+        ])
+        self.assertEqual([it["num_scenes"] for it in results["iterations"]],
+                         [1, 2, 3, 3, 2, 1, 1])
+        self.assertEqual(results["status"], psd.STATUS_PASS)
+        self.assertEqual(results["max_scenes"], 1)
+        self.assertEqual(results["recovery"]["recovered_density"], 1)
+
+    def test_confirmation_ignores_only_startup_samples_of_retired_clones(self):
+        base = _sample("Camera_01", 2000, 300)
+        first = {"vlm": _source([base]), "alerts": _alerts([])}
+        for camera, start, expected in [
+            ("Camera_01-3", 900, psd.STATUS_PASS),
+            ("Camera_02", 900, psd.STATUS_INVALID),
+            ("Camera_01-3", 2000, psd.STATUS_INVALID),
+        ]:
+            with self.subTest(camera=camera, start=start):
+                confirm = {"vlm": _source([base]),
+                           "alerts": _source([_sample(camera, start, 300)], steady_ms=1000)}
+                result, _ = self._run([first, first, first, confirm, first],
+                                      clone_offset=1, max_iterations=2)
+                self.assertEqual(result["status"], expected)
+
+    def test_successful_same_level_retry_resolves_invalid_before_stopping(self):
+        good = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
+        missing = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
+        recovered = {"vlm": _source([_sample("Camera_01", 1000, 300),
+                                     _sample("Camera_01-2", 1000, 300)]),
+                     "alerts": _alerts([])}
+        results, _, output = self._run_with_output([good, missing, recovered], max_iterations=2)
+        self.assertEqual(results["status"], psd.STATUS_PASS)
+        self.assertFalse(results["performance_limit_established"])
+        self.assertEqual(
+            [call.args[0] for call in output.call_args_list
+             if call.args and str(call.args[0]).startswith("Recovery:")],
+            ["Recovery: RETRY"],
+        )
+
+    def test_valid_target_miss_retry_resolves_parser_but_not_recovery_limit(self):
+        good = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
+        missing = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
+        target_miss = {
+            "vlm": _source([_sample("Camera_01", 1000, 5000),
+                            _sample("Camera_01-2", 1000, 5000)]),
+            "alerts": _alerts([]),
+        }
+        results, _, output = self._run_with_output([good, missing, target_miss])
+        self.assertEqual(results["status"], psd.STATUS_PASS)
+        self.assertFalse(results["performance_limit_established"])
+        self.assertIn("5000ms > 4000ms", results["limit_reason"])
+        self.assertIn(
+            "Recovery: RETRY",
+            [call.args[0] for call in output.call_args_list if call.args],
+        )
+
+    def test_unresolved_invalid_cannot_be_hidden_by_confirmation_target_miss(self):
+        good = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
+        missing = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
+        target_miss = {"vlm": _source([_sample("Camera_01", 1000, 5000)]),
+                       "alerts": _alerts([])}
+        results, _, output = self._run_with_output([good, missing, missing, target_miss])
+        self.assertEqual(results["status"], psd.STATUS_INVALID)
+        self.assertFalse(results["met_target"])
+        self.assertNotIn(
+            "Recovery: CONFIRMED",
+            [call.args[0] for call in output.call_args_list if call.args],
+        )
+
+    def test_nonrecoverable_invalid_still_invalidates_run(self):
         results, out_dir = self._run([
             {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])},
-            {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])},
+            {"vlm": _source([_sample("Camera_01", 1000, 0),
+                             _sample("Camera_01-2", 1000, 300)]), "alerts": _alerts([])},
         ])
 
         statuses = [it["status"] for it in results["iterations"]]
@@ -275,31 +465,35 @@ class RunStatusTest(unittest.TestCase):
             {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])},
             {"vlm": _source([_sample("Camera_01-2", 1000, 300)]), "alerts": _alerts([])},
         ]
-        results, _ = self._run(list(raws), latency_scope="all_cameras")
-        last = results["iterations"][-1]
-        self.assertEqual(last["status"], psd.STATUS_INVALID)
-        self.assertIn("active camera(s) Camera_01", last["status_reason"])
+        results, _ = self._run(
+            list(raws) + [raws[-1], raws[0], raws[0]], latency_scope="all_cameras"
+        )
+        failed = results["iterations"][1]
+        self.assertEqual(failed["status"], psd.STATUS_INVALID)
+        self.assertIn("active camera(s) Camera_01", failed["status_reason"])
+        self.assertTrue(results["recovery"]["confirmed"])
 
         results, _ = self._run(list(raws) + [{"vlm": _source([]), "alerts": _alerts([])}],
-                               latency_scope="new_camera", max_iterations=2)
+                                  latency_scope="new_camera", max_iterations=2)
         self.assertEqual([it["status"] for it in results["iterations"]],
                          [psd.STATUS_PASS, psd.STATUS_PASS])
 
     def test_every_scaled_camera_is_required(self):
         # Scene increment 2: the second iteration runs Camera_01, -2 and -3,
         # so a silent Camera_01-2 must not let it pass.
+        invalid = {"vlm": _source([_sample("Camera_01", 1000, 300),
+                                   _sample("Camera_01-3", 1000, 300)]), "alerts": _alerts([])}
+        good = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
         results, _ = self._run([
-            {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])},
-            {"vlm": _source([_sample("Camera_01", 1000, 300),
-                             _sample("Camera_01-3", 1000, 300)]), "alerts": _alerts([])},
+            good, invalid, invalid, good, good,
         ], scene_increment=2)
-        last = results["iterations"][-1]
-        self.assertEqual(last["status"], psd.STATUS_INVALID)
-        self.assertIn("active camera(s) Camera_01-2", last["status_reason"])
+        failed = results["iterations"][1]
+        self.assertEqual(failed["status"], psd.STATUS_INVALID)
+        self.assertIn("active camera(s) Camera_01-2", failed["status_reason"])
 
     def test_baseline_requires_base_camera(self):
         results, _ = self._run([{"vlm": _source([_sample("Camera_02", 1000, 300)]),
-                                 "alerts": _alerts([])}], max_iterations=1)
+                                    "alerts": _alerts([])}], max_iterations=1)
         it = results["iterations"][0]
         self.assertEqual(it["status"], psd.STATUS_INVALID)
         self.assertIn("active camera(s) Camera_01", it["status_reason"])
