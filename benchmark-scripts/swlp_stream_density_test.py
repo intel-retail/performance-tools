@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import io
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -218,28 +219,146 @@ class SADWindowTest(unittest.TestCase):
             self.assertEqual(result.iterations[0].latency_ms, 11492)
             self.assertEqual(result.iterations[0].latency_details["vlm_pair_count"], 2)
             self.assertEqual(result.iterations[0].actual_samples, 8)
+            data = json.loads(next(Path(root).glob("swlp_stream_density_*.json")).read_text())
+            self.assertNotIn("performance_limit_established", data)
 
-    def test_second_scene_timeout_keeps_diagnostic_baseline_only(self):
+    def test_iteration_cap_pass_does_not_claim_a_performance_limit(self):
         with tempfile.TemporaryDirectory() as root:
-            bench = sad.SADStreamDensity(root, 10000, "max", 1, 60, 40, root, 5)
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            bench = sad.SADStreamDensity(root, 10000, "max", 1, 60, 40, root, 1)
             with patch.object(sad, "_docker_compose"), patch.object(sad, "_clean_metrics"), \
                     patch.object(sad, "_wait_for_ovms_ready", return_value=True), \
                     patch.object(sad, "_scale_pipeline_services"), \
-                    patch.object(sad, "_wait_for_scenes", side_effect=[{"A"}, TimeoutError("1/2")]), \
+                    patch.object(sad, "_wait_for_scenes", return_value={"A"}), \
+                    patch.object(sad, "_collect_latency_from_docker_logs",
+                                 return_value=({"e2e_latency_count": 4}, {"A": 4})), \
+                    patch.object(sad, "_collect_latency_from_files",
+                                 return_value={"vlm_SAD_avg_ms": 7000, "vlm_pair_count": 1}), \
+                    patch.object(bench, "_memory_safe", return_value=True), \
+                    patch.object(sad.time, "sleep"), patch.object(sad.psutil, "cpu_percent", return_value=0), \
+                    patch.object(sad, "datetime", wraps=datetime) as clock:
+                clock.now.side_effect = [
+                    start, start + timedelta(seconds=40), start + timedelta(seconds=41),
+                    start + timedelta(seconds=42),
+                ]
+                result = bench.run()
+            self.assertIsNone(result.performance_limit_established)
+            data = json.loads(next(Path(root).glob("swlp_stream_density_*.json")).read_text())
+            self.assertNotIn("performance_limit_established", data)
+
+    def test_repeated_scene_timeout_recovers_and_confirms_without_recalibrating_baseline(self):
+        with tempfile.TemporaryDirectory() as root:
+            bench = sad.SADStreamDensity(root, 10000, "max", 1, 60, 40, root, 5)
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            with patch.object(sad, "_docker_compose"), patch.object(sad, "_clean_metrics"), \
+                    patch.object(sad, "_wait_for_ovms_ready", return_value=True), \
+                    patch.object(sad, "_scale_pipeline_services") as scale, \
+                    patch.object(sad, "_wait_for_scenes", side_effect=[
+                        {"A"}, TimeoutError("1/2"), TimeoutError("1/2"), {"A"}, {"A"}]), \
                     patch.object(sad, "_collect_latency_from_docker_logs",
                                  return_value=({"e2e_latency_count": 4}, {"A": 4})), \
                     patch.object(sad, "_collect_latency_from_files",
                                  return_value={"vlm_SAD_avg_ms": 7529, "vlm_pair_count": 1}), \
                     patch.object(bench, "_memory_safe", return_value=True), \
-                    patch.object(sad.time, "sleep"), patch.object(sad.psutil, "cpu_percent", return_value=0):
-                with self.assertRaisesRegex(TimeoutError, "1/2"):
+                    patch.object(sad.time, "sleep"), patch.object(sad.psutil, "cpu_percent", return_value=0), \
+                    patch.object(sad, "datetime", wraps=datetime) as clock:
+                clock.now.side_effect = [
+                    t for _ in range(3)
+                    for t in (start, start + timedelta(seconds=40), start)
+                ] + [start]
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    result = bench.run()
+            self.assertEqual([call.args[1] for call in scale.call_args_list], [1, 2, 2, 1, 1])
+            self.assertEqual(result.max_scenes, 1)
+            self.assertEqual(result.recovery_reason, "repeated_scene_readiness_timeouts")
+            self.assertEqual(result.recovery_failed_density, 2)
+            self.assertEqual(result.recovery_confirmed_density, 1)
+            self.assertFalse(result.performance_limit_established)
+            self.assertEqual(result.iterations[0].expected_samples, 4)
+            self.assertEqual(output.getvalue().count("Recovery: CONFIRMED"), 1)
+            self.assertEqual(output.getvalue().count("Max Scenes:"), 1)
+            data = json.loads(next(Path(root).glob("swlp_stream_density_*.json")).read_text())
+            self.assertEqual(data["recovery_reason"], "repeated_scene_readiness_timeouts")
+            self.assertEqual(data["failed_density"], 2)
+            self.assertEqual(data["confirmed_density"], 1)
+            self.assertFalse(data["performance_limit_established"])
+            self.assertEqual(data["recovery"], {
+                "reason": "repeated_scene_readiness_timeouts",
+                "failed_density": 2,
+                "confirmed_density": 1,
+                "performance_limit_established": False,
+            })
+            self.assertEqual(len(data["iterations"]), 1)
+            self.assertEqual(len(data["recovery_evidence"]), 3)
+
+    def test_readiness_timeout_without_earlier_pass_does_not_recover(self):
+        with tempfile.TemporaryDirectory() as root:
+            bench = sad.SADStreamDensity(root, 10000, "max", 1, 60, 40, root, 5)
+            output = io.StringIO()
+            with patch.object(sad, "_docker_compose"), patch.object(sad, "_clean_metrics"), \
+                    patch.object(sad, "_wait_for_ovms_ready", return_value=True), \
+                    patch.object(sad, "_scale_pipeline_services") as scale, \
+                    patch.object(sad, "_wait_for_scenes", side_effect=TimeoutError("0/1")), \
+                    patch.object(bench, "_memory_safe", return_value=True), \
+                    patch.object(bench, "_recover") as recover, patch.object(sad.time, "sleep"), \
+                    redirect_stdout(output):
+                with self.assertRaisesRegex(TimeoutError, "0/1"):
                     bench.run()
-            diagnostic, = Path(root).glob("sad_incomplete_*.json")
-            data = json.loads(diagnostic.read_text())
-            self.assertEqual(data["status"], "inconclusive")
-            self.assertEqual(data["attempted_scenes"], 2)
-            self.assertEqual(data["baseline"]["latency_ms"], 7529)
-            self.assertFalse(list(Path(root).glob("swlp_stream_density_*.json")))
+            self.assertEqual([call.args[1] for call in scale.call_args_list], [1])
+            recover.assert_not_called()
+            self.assertNotIn("Recovery:", output.getvalue())
+
+    def test_unsuccessful_recovery_confirmations_are_retained_and_not_reported(self):
+        with tempfile.TemporaryDirectory() as root:
+            bench = sad.SADStreamDensity(root, 10000, "max", 1, 60, 40, root, 5)
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            output = io.StringIO()
+            with patch.object(sad, "_docker_compose"), patch.object(sad, "_clean_metrics"), \
+                    patch.object(sad, "_wait_for_ovms_ready", return_value=True), \
+                    patch.object(sad, "_scale_pipeline_services") as scale, \
+                    patch.object(sad, "_wait_for_scenes", side_effect=[
+                        {"A"}, TimeoutError("1/2"), TimeoutError("1/2"),
+                        {"A"}, {"A"}, {"A"}, {"A"}]), \
+                    patch.object(sad, "_collect_latency_from_docker_logs",
+                                 return_value=({"e2e_latency_count": 4}, {"A": 4})), \
+                    patch.object(sad, "_collect_latency_from_files", side_effect=[
+                        {"vlm_SAD_avg_ms": 7000, "vlm_pair_count": pair}
+                        for pair in (1, 0, 0, 0, 0)]), \
+                    patch.object(bench, "_memory_safe", return_value=True), \
+                    patch.object(sad.time, "sleep"), patch.object(sad.psutil, "cpu_percent", return_value=0), \
+                    patch.object(sad, "datetime", wraps=datetime) as clock, redirect_stdout(output):
+                clock.now.side_effect = [
+                    t for _ in range(5)
+                    for t in (start, start + timedelta(seconds=40), start)
+                ]
+                with self.assertRaisesRegex(RuntimeError, "recovery inconclusive"):
+                    bench.run()
+            self.assertEqual([call.args[1] for call in scale.call_args_list],
+                             [1, 2, 2, 1, 1, 1, 1])
+            self.assertNotIn("Recovery: CONFIRMED", output.getvalue())
+            diagnostic = json.loads(next(Path(root).glob("sad_incomplete_*.json")).read_text())
+            self.assertEqual(diagnostic["status"], "recovery_inconclusive")
+            self.assertFalse(diagnostic["performance_limit_established"])
+            self.assertEqual(len(diagnostic["evidence"]), 5)
+            self.assertTrue(diagnostic["evidence"][0]["passed"])
+            self.assertTrue(all(not item["passed"] for item in diagnostic["evidence"][1:]))
+
+    def test_unrelated_recovery_exception_propagates_without_changing_evidence(self):
+        with tempfile.TemporaryDirectory() as root:
+            bench = sad.SADStreamDensity(root, 10000, "max", 1, 60, 40, root, 5)
+            failed = sad.IterationResult(num_scenes=2, latency_ms=0, passed=False)
+            result = sad.StreamDensityResult(evidence=[failed])
+            selected = {2: failed}
+            with patch.object(bench, "_memory_safe", return_value=True), \
+                    patch.object(sad, "_clean_metrics"), \
+                    patch.object(sad, "_scale_pipeline_services",
+                                 side_effect=OSError("pipeline control failed")):
+                with self.assertRaisesRegex(OSError, "pipeline control failed"):
+                    bench._recover(result, selected, {1}, 0.1, "test_reason", 2)
+            self.assertEqual(result.evidence, [failed])
+            self.assertFalse(result.evidence[0].passed)
+            self.assertFalse(list(Path(root).glob("sad_incomplete_*.json")))
 
     def test_short_baseline_and_silent_scene_retry_before_scaling(self):
         with tempfile.TemporaryDirectory() as root:
@@ -267,3 +386,43 @@ class SADWindowTest(unittest.TestCase):
             self.assertEqual(result.max_scenes, 1)
             self.assertEqual(result.iterations[-1].expected_samples, 8)
             self.assertAlmostEqual(result.iterations[-1].throughput_ratio, 3 / 8)
+
+    def test_incomplete_recovery_requires_two_consecutive_fresh_passes(self):
+        with tempfile.TemporaryDirectory() as root:
+            bench = sad.SADStreamDensity(root, 10000, "max", 1, 60, 40, root, 6)
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            counts = [{"A": 4}] + [{"A": 4}] * 3 + [{"A": 4}] * 4
+            pairs = [1, 0, 0, 0, 1, 0, 1, 1]
+            with patch.object(sad, "_docker_compose"), patch.object(sad, "_clean_metrics"), \
+                    patch.object(sad, "_wait_for_ovms_ready", return_value=True), \
+                    patch.object(sad, "_scale_pipeline_services") as scale, \
+                    patch.object(sad, "_wait_for_scenes", side_effect=[
+                        {"A"}, {"A", "B"}, {"A", "B"}, {"A", "B"},
+                        {"A"}, {"A"}, {"A"}, {"A"}]), \
+                    patch.object(sad, "_collect_latency_from_docker_logs", side_effect=[
+                        ({"e2e_latency_count": 4}, count) for count in counts]), \
+                    patch.object(sad, "_collect_latency_from_files", side_effect=[
+                        {"vlm_SAD_avg_ms": 7000, "vlm_pair_count": pair} for pair in pairs]), \
+                    patch.object(bench, "_memory_safe", return_value=True), \
+                    patch.object(sad.time, "sleep"), patch.object(sad.psutil, "cpu_percent", return_value=0), \
+                    patch.object(sad, "datetime", wraps=datetime) as clock:
+                clock.now.side_effect = [
+                    t for _ in range(8)
+                    for t in (start, start + timedelta(seconds=40), start)
+                ] + [start]
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    result = bench.run()
+
+            text = output.getvalue()
+            self.assertEqual([call.args[1] for call in scale.call_args_list],
+                             [1, 2, 2, 2, 1, 1, 1, 1])
+            self.assertEqual(result.recovery_reason, "incomplete_measurement_retry_limit")
+            self.assertEqual(result.max_scenes, 1)
+            self.assertEqual(len(result.evidence), 8)
+            self.assertEqual(text.count("SWEEPING-START:"), 8)
+            self.assertEqual(text.count("SWEEPING-STOP:"), 8)
+            self.assertEqual(text.count("Recovery: CONFIRMED"), 1)
+            self.assertNotIn("SWEEPING-", text.split("Recovery: CONFIRMED", 1)[1])
+            self.assertEqual(result.iterations[0].expected_samples, 4)
+            self.assertEqual([window.num_scenes for window in result.iterations], [1, 2])

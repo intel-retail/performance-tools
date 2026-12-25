@@ -25,6 +25,10 @@ one complete VLM pair from the active application file. One or two pairs
 trigger a warning. BA latency never substitutes for VLM latency.
 Incomplete windows are retried at the same density up to three attempts,
 subject to the iteration limit. A diagnostic baseline is not a final KPI.
+If those retries, or two scene-readiness attempts, fail above a previously
+passing density, the real pipeline is stepped down. Recovery accepts a
+density only after two consecutive fresh, complete passing windows. It does
+not recalibrate the original one-scene throughput baseline.
 
 Sub-commands
 ------------
@@ -134,6 +138,13 @@ class StreamDensityResult:
     met_target: bool = False
     iterations: List[IterationResult] = field(default_factory=list)
     best_iteration: Optional[IterationResult] = None
+    evidence: List[IterationResult] = field(default_factory=list)
+    recovery_reason: Optional[str] = None
+    recovery_failed_density: Optional[int] = None
+    recovery_confirmed_density: Optional[int] = None
+    # Only populated for recovery, where a confirmed fallback is explicitly
+    # not an observed performance limit.
+    performance_limit_established: Optional[bool] = None
 
 
 # ---------------------------------------------------------------------------
@@ -912,6 +923,10 @@ class SADStreamDensity:
     """
 
     MEMORY_SAFETY_PERCENT = 90
+    INCOMPLETE_RETRY_LIMIT = 3
+    READINESS_RETRY_LIMIT = 2
+    RECOVERY_ATTEMPT_LIMIT = 4
+    RECOVERY_PASS_WINDOWS = 2
 
     def __init__(
         self,
@@ -957,6 +972,11 @@ class SADStreamDensity:
         best: Optional[IterationResult] = None
         baseline_rate = None
         incomplete_attempts = 0
+        readiness_attempts = 0
+        recovery_reason = None
+        recovery_failed_density = None
+        passing_densities = set()
+        selected = {}
 
         for iteration in range(1, max_iter + 1):
             print(f"\n{'='*70}")
@@ -986,8 +1006,22 @@ class SADStreamDensity:
             try:
                 ready_scenes = _wait_for_scenes(num_scenes)
             except TimeoutError:
+                if best is not None and num_scenes > best.num_scenes:
+                    readiness_attempts += 1
+                    if readiness_attempts < self.READINESS_RETRY_LIMIT:
+                        if iteration < max_iter:
+                            logger.warning(
+                                "SAD scene readiness timed out at %d scenes; retrying same density",
+                                num_scenes)
+                            continue
+                        self._save_incomplete_baseline(result, num_scenes)
+                        raise
+                    recovery_reason = "repeated_scene_readiness_timeouts"
+                    recovery_failed_density = num_scenes
+                    break
                 self._save_incomplete_baseline(result, num_scenes)
                 raise
+            readiness_attempts = 0
             time.sleep(self.init_duration)
             logger.info("Collecting data for %ds …", self.stabilise_duration)
             start = datetime.now(timezone.utc)
@@ -1027,6 +1061,9 @@ class SADStreamDensity:
                 scene_counts=dict(counts),
                 measurement_seconds=duration,
             )
+            result.evidence.append(it_result)
+            selected[num_scenes] = it_result
+            result.iterations = list(selected.values())
 
             self._print_iteration(it_result)
             print(f"SWEEPING-STOP: {end.astimezone().isoformat()}")
@@ -1039,9 +1076,16 @@ class SADStreamDensity:
                 incomplete_attempts += 1
                 logger.warning("Incomplete SAD window: VLM latency=%s, ready=%s measured=%s",
                                latency, ready_scenes, counts)
-                if iteration == max_iter or incomplete_attempts >= 3:
+                if incomplete_attempts >= self.INCOMPLETE_RETRY_LIMIT:
+                    if best is not None and num_scenes > best.num_scenes:
+                        recovery_reason = "incomplete_measurement_retry_limit"
+                        recovery_failed_density = num_scenes
+                        break
                     self._save_incomplete_baseline(result, num_scenes)
                     raise RuntimeError("SAD inconclusive: no complete measurement before retry limit")
+                if iteration == max_iter:
+                    self._save_incomplete_baseline(result, num_scenes)
+                    raise RuntimeError("SAD inconclusive: no complete measurement before iteration limit")
                 continue
             incomplete_attempts = 0
 
@@ -1053,22 +1097,26 @@ class SADStreamDensity:
             if latency_ok and throughput_ok:
                 it_result.passed = True
                 best = it_result
+                passing_densities.add(num_scenes)
                 print(f"  ✓ PASSED  (latency={latency:.0f}ms, throughput={throughput_ratio:.0%})")
             elif not latency_ok:
                 it_result.passed = False
                 print(f"  ✗ FAILED  (latency {latency:.0f}ms > {self.target_latency_ms:.0f}ms)")
-                result.iterations.append(it_result)
                 break
             else:
                 it_result.passed = False
                 print(f"  ✗ FAILED  (throughput {throughput_ratio:.0%} < "
                       f"min {self.min_throughput_ratio:.0%})")
-                result.iterations.append(it_result)
                 break
 
-            result.iterations.append(it_result)
             num_scenes += self.scene_increment
 
+        if recovery_reason is not None:
+            best = self._recover(
+                result, selected, passing_densities, baseline_rate,
+                recovery_reason, recovery_failed_density)
+
+        result.iterations = list(selected.values())
         result.best_iteration = best
         result.max_scenes = best.num_scenes if best else 0
         result.met_target = best is not None
@@ -1076,6 +1124,86 @@ class SADStreamDensity:
         self._export(result)
         self._print_summary(result)
         return result
+
+    def _recover(self, result, selected, passing_densities, baseline_rate,
+                 reason, failed_density):
+        """Confirm the highest previously passing density after an inconclusive scale-up."""
+        result.recovery_reason = reason
+        result.recovery_failed_density = failed_density
+        result.performance_limit_established = False
+        logger.warning("Starting SAD recovery: reason=%s failed_density=%d",
+                       reason, failed_density)
+
+        for density in sorted(passing_densities, reverse=True):
+            consecutive = 0
+            for attempt in range(1, self.RECOVERY_ATTEMPT_LIMIT + 1):
+                if not self._memory_safe():
+                    raise RuntimeError("Unsafe memory level during SAD recovery")
+
+                _clean_metrics(self.results_dir)
+                _scale_pipeline_services(self.app_dir, density)
+                try:
+                    ready_scenes = _wait_for_scenes(density)
+                except TimeoutError:
+                    consecutive = 0
+                    logger.warning("Recovery readiness failed at %d scenes (attempt %d/%d)",
+                                   density, attempt, self.RECOVERY_ATTEMPT_LIMIT)
+                    continue
+
+                time.sleep(self.init_duration)
+                logger.info("Collecting recovery data for %ds …", self.stabilise_duration)
+                start = datetime.now(timezone.utc)
+                print(f"SWEEPING-START: {start.astimezone().isoformat()}")
+                time.sleep(self.stabilise_duration)
+                end = datetime.now(timezone.utc)
+                duration = (end - start).total_seconds()
+                stats, counts = _collect_latency_from_docker_logs(start, end)
+                stats.update(_collect_latency_from_files(self.results_dir, start, end))
+                latency = _extract_latency_value(stats, self.latency_metric)
+                actual_samples = int(stats.get("e2e_latency_count", 0))
+                vlm_pairs = stats["vlm_pair_count"]
+                complete = (latency > 0 and vlm_pairs >= 1
+                            and actual_samples >= self.min_ba_samples
+                            and set(counts) == ready_scenes)
+                expected = density * baseline_rate * duration if baseline_rate else 0
+                expected_samples = round(expected)
+                throughput_ratio = actual_samples / expected_samples if expected_samples else 0.0
+                window = IterationResult(
+                    num_scenes=density, latency_ms=latency, latency_details=stats,
+                    memory_percent=psutil.virtual_memory().percent,
+                    cpu_percent=psutil.cpu_percent(interval=1),
+                    timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    actual_samples=actual_samples, expected_samples=expected_samples,
+                    throughput_ratio=throughput_ratio,
+                    samples_per_scene=actual_samples / density,
+                    scene_counts=dict(counts), measurement_seconds=duration)
+                latency_ok = latency > 0 and latency <= self.target_latency_ms
+                throughput_ok = baseline_rate is None or throughput_ratio >= self.min_throughput_ratio
+                window.passed = complete and latency_ok and throughput_ok
+                result.evidence.append(window)
+                selected[density] = window
+                self._print_iteration(window)
+                print(f"SWEEPING-STOP: {end.astimezone().isoformat()}")
+
+                if window.passed:
+                    consecutive += 1
+                    print(f"  ✓ RECOVERY PASS {consecutive}/{self.RECOVERY_PASS_WINDOWS}")
+                    if consecutive == self.RECOVERY_PASS_WINDOWS:
+                        result.recovery_confirmed_density = density
+                        logger.warning(
+                            "SAD recovery confirmed density=%d; failed_density=%d reason=%s",
+                            density, failed_density, reason)
+                        print("Recovery: CONFIRMED")
+                        return window
+                else:
+                    consecutive = 0
+                    logger.warning(
+                        "Recovery window failed at %d scenes: complete=%s latency_ok=%s "
+                        "throughput_ok=%s", density, complete, latency_ok, throughput_ok)
+
+        self._save_recovery_failure(result, selected)
+        raise RuntimeError(
+            f"SAD recovery inconclusive: could not confirm below failed density {failed_density}")
 
     # ---- internal ---------------------------------------------------------
 
@@ -1098,6 +1226,21 @@ class SADStreamDensity:
                        "target_latency_ms": result.target_latency_ms,
                        "baseline": asdict(result.iterations[0])}, output, indent=2)
         logger.warning("Incomplete SAD scaling; diagnostic baseline only: %s", path)
+
+    def _save_recovery_failure(self, result: StreamDensityResult, selected) -> None:
+        """Retain all recovery evidence without publishing an unconfirmed KPI."""
+        path = Path(self.results_dir) / f"sad_incomplete_{time.time_ns()}.json"
+        with path.open("x") as output:
+            json.dump({
+                "status": "recovery_inconclusive",
+                "recovery_reason": result.recovery_reason,
+                "failed_density": result.recovery_failed_density,
+                "confirmed_density": None,
+                "performance_limit_established": False,
+                "selected_windows": [asdict(window) for window in selected.values()],
+                "evidence": [asdict(window) for window in result.evidence],
+            }, output, indent=2)
+        logger.warning("SAD recovery evidence retained: %s", path)
 
     def _print_header(self) -> None:
         print("=" * 70)
@@ -1134,6 +1277,10 @@ class SADStreamDensity:
         print(f"  Target Latency:  {result.target_latency_ms:.0f}ms")
         print(f"  Max Scenes:      {result.max_scenes}")
         print(f"  Met Target:      {'Yes' if result.met_target else 'No'}")
+        if result.recovery_confirmed_density is not None:
+            print(f"  Recovery:        Confirmed ({result.recovery_reason})")
+            print(f"  Failed Density:  {result.recovery_failed_density}")
+            print("  Established Limit: No")
         if result.best_iteration:
             print(f"  Best Latency:    {result.best_iteration.latency_ms:.0f}ms "
                   f"@ {result.best_iteration.num_scenes} scene(s)")
@@ -1179,6 +1326,34 @@ class SADStreamDensity:
                 for it in result.iterations
             ],
         }
+        if result.recovery_reason is not None:
+            data["performance_limit_established"] = result.performance_limit_established
+            data["recovery_reason"] = result.recovery_reason
+            data["failed_density"] = result.recovery_failed_density
+            data["confirmed_density"] = result.recovery_confirmed_density
+            data["recovery"] = {
+                "reason": result.recovery_reason,
+                "failed_density": result.recovery_failed_density,
+                "confirmed_density": result.recovery_confirmed_density,
+                "performance_limit_established": False,
+            }
+            data["recovery_evidence"] = [
+                {
+                    "num_scenes": it.num_scenes,
+                    "latency_ms": round(it.latency_ms, 2),
+                    "passed": it.passed,
+                    "actual_samples": it.actual_samples,
+                    "expected_samples": it.expected_samples,
+                    "throughput_ratio": round(it.throughput_ratio, 3),
+                    "scene_counts": it.scene_counts,
+                    "measurement_seconds": it.measurement_seconds,
+                    "latency_details": {
+                        k: round(v, 2) if isinstance(v, float) else v
+                        for k, v in it.latency_details.items()
+                    },
+                }
+                for it in result.evidence
+            ]
         if result.best_iteration:
             data["best_iteration"] = {
                 "num_scenes": result.best_iteration.num_scenes,
