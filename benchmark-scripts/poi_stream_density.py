@@ -26,7 +26,10 @@ distinct post-inference frames on scenescape/data/camera/Camera_02 must cover
 the window with no capture or receipt gap over five seconds, including both
 edges. This experimental threshold does not establish matching accuracy.
 See camera_02_health in raw/iterNN/latency_samples.json for gap locations.
+Only monitor a real measurement window, never a failed readiness attempt.
 Verified absence contributes no zero latency. Measured samples still count.
+Set POI_CAMERA_02_TAIL_SECONDS=6 with verify_frames to diagnose delayed
+delivery. Frames received after the window never repair its coverage or KPI.
 """
 
 import argparse
@@ -50,6 +53,12 @@ from pathlib import Path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s  %(message)s")
 logger = logging.getLogger(__name__)
+
+
+class CameraReadinessTimeout(TimeoutError):
+    def __init__(self, pending: set):
+        self.missing = frozenset(pending)
+        super().__init__(f"POI startup timeout, missing cameras: {sorted(pending)}")
 
 
 @dataclass
@@ -79,6 +88,7 @@ class BenchmarkConfig:
     # applications' metrics files may sit in the same directories.
     vlm_application: str = "Person-of-Interest"
     camera_02_policy: str = "strict"
+    camera_02_tail_seconds: int = 0
 
 
 STATUS_PASS = "PASS"
@@ -96,6 +106,8 @@ ALERTS_API_MAX_LIMIT = 500  # POI backend caps GET /api/v1/alerts at 500.
 class IterationMetrics:
     """Metrics for one iteration"""
     num_scenes: int
+    attempt: int
+    recovery_phase: str  # sweep | retry | confirm
     new_component: Optional[str]
     status: str  # PASS | FAIL | INVALID
     status_reason: str
@@ -151,6 +163,9 @@ class StreamDensityBenchmark:
     def run(self) -> Dict[str, Any]:
         """Execute benchmark - makes all scaling decisions"""
         monitor = self.config.camera_02_policy == "verify_frames"
+        tail = self.config.camera_02_tail_seconds
+        if tail < 0 or (tail and not monitor):
+            raise ValueError("Camera_02 tail requires verify_frames and a non-negative duration")
         if monitor and (self.config.latency_window != "steady_state"
                         or self.config.latency_scope != "all_cameras"
                         or self.config.measure_duration <= 0):
@@ -169,6 +184,16 @@ class StreamDensityBenchmark:
             "status": STATUS_FAIL,
             "status_reason": "",
             "best_iteration": None,
+            "performance_limit_established": False,
+            "limit_reason": None,
+            "failed_density": None,
+            "recovery": {
+                "attempted": False,
+                "confirmed": False,
+                "reason": None,
+                "failed_density": None,
+                "recovered_density": None,
+            },
             "timestamp": datetime.now().isoformat()
         }
         
@@ -178,8 +203,28 @@ class StreamDensityBenchmark:
         max_iterations = 1 if self.config.single_run else self.config.max_iterations
         steady_state = self.config.latency_window == "steady_state"
         active_cameras: set = set()
-        
-        for iteration in range(1, max_iterations + 1):
+        phase = "sweep"
+        sweep_iterations = 0
+        attempt = 0
+        # A sweep level can have one retry, and confirmation can visit each
+        # previously passing level for at most two windows.
+        attempt_budget = max(1, max_iterations * 4)
+        passing_densities: List[int] = []
+        confirmation_candidates: List[int] = []
+        confirmation_passes = 0
+        previous_missing = frozenset()
+        memory_aborted = False
+        recovery_confirmed = False
+        unresolved_invalid = False
+        terminal_metrics = None
+
+        while attempt < attempt_budget:
+            if phase == "sweep":
+                if sweep_iterations >= max_iterations:
+                    break
+                sweep_iterations += 1
+            attempt += 1
+            iteration = attempt
             # Get new component name for this iteration
             new_component = self._get_new_component_name(num_scenes)
             
@@ -191,7 +236,8 @@ class StreamDensityBenchmark:
             
             # Check memory
             if not self._memory_safe():
-                logger.warning("Memory threshold exceeded – stopping")
+                memory_aborted = True
+                logger.error("Memory threshold exceeded – stopping")
                 break
             
             # Reset POI state
@@ -210,13 +256,23 @@ class StreamDensityBenchmark:
             
             # Wait for alert (tell POI to wait). Stream-density waits already
             # include the stabilisation sleep after the alert.
+            readiness_error = None
+            missing = frozenset()
             if steady_state and self.config.latency_scope == "all_cameras":
                 cameras = self._expected_cameras(num_scenes)
                 if len(cameras) != num_scenes:
                     raise RuntimeError(f"Cannot identify all {num_scenes} scaled POI cameras")
-                self._wait_for_cameras(cameras, datetime.now(UTC))
-                got_alert = True
-                time.sleep(self.config.stabilise_duration)
+                try:
+                    self._wait_for_cameras(cameras, datetime.now(UTC))
+                    got_alert = True
+                    time.sleep(self.config.stabilise_duration)
+                except CameraReadinessTimeout as exc:
+                    # A readiness timeout is measurement invalidity, not a
+                    # target miss. Keep it inside a complete WSF window.
+                    got_alert = False
+                    missing = exc.missing
+                    readiness_error = str(exc)
+                    logger.warning("%s at %d scenes: %s", phase, num_scenes, exc)
             elif self.config.single_run:
                 got_alert = self._call_alert_script(
                     new_component,
@@ -237,22 +293,38 @@ class StreamDensityBenchmark:
             # samples; only later samples count toward a steady-state KPI.
             steady_start = datetime.now(UTC) if steady_state else None
             print(f"SWEEPING-START: {(steady_start or iteration_start).astimezone().isoformat()}")
-            with (ThreadPoolExecutor(max_workers=1) if monitor else nullcontext()) as pool:
+            observe_frames = monitor and got_alert and self.config.measure_duration > 0
+            with (ThreadPoolExecutor(max_workers=1) if observe_frames else nullcontext()) as pool:
                 if pool is not None:
-                    frames = pool.submit(_camera_02_frames, self.config.measure_duration)
+                    frames = pool.submit(_camera_02_frames, self.config.measure_duration + tail)
                 if steady_state and got_alert and self.config.measure_duration > 0:
                     logger.info("Collecting steady-state samples for %ds", self.config.measure_duration)
                     time.sleep(self.config.measure_duration)
                 measurement_end = datetime.now(UTC)
                 raw_metrics = self._collect_raw_metrics(iteration_start, steady_start, measurement_end)
                 if pool is not None:
-                    raw_metrics["camera_02_health"] = _frame_coverage(
-                        frames.result(), _to_epoch_ms(steady_start), _to_epoch_ms(measurement_end))
+                    observations = frames.result()
+                    start_ms = _to_epoch_ms(steady_start)
+                    end_ms = _to_epoch_ms(measurement_end)
+                    health = _frame_coverage(observations, start_ms, end_ms)
+                    if tail:
+                        health.update(_late_frame_diagnostics(observations, start_ms, end_ms, tail))
+                    raw_metrics["camera_02_health"] = health
             scaled = self._expected_cameras(num_scenes)
             active_cameras.update(scaled)
             active_cameras.update(_cameras_with_samples(raw_metrics))
+            if phase == "confirm":
+                # Completions during scale-down can reintroduce retired clones.
+                # Keep any clone still producing evidence in the KPI window.
+                retired = self._expected_cameras(results["failed_density"]) - scaled
+                measured = {
+                    camera for source in ("vlm", "alerts")
+                    for camera, counts in ((raw_metrics.get(source) or {}).get("ids") or {}).items()
+                    if counts["measured"]["count"]
+                }
+                active_cameras.difference_update(retired - measured)
             required = active_cameras.copy()
-            if monitor and "Camera_02" not in scaled:
+            if observe_frames and "Camera_02" not in scaled:
                 if _verified_no_event(raw_metrics):
                     required.discard("Camera_02")
                 else:
@@ -273,9 +345,14 @@ class StreamDensityBenchmark:
             status, status_reason = _determine_status(
                 selection, got_alert, new_component, self.config.target_latency_ms
             )
+            if readiness_error:
+                status = STATUS_INVALID
+                status_reason = readiness_error
             
             metrics = IterationMetrics(
                 num_scenes=num_scenes,
+                attempt=attempt,
+                recovery_phase=phase,
                 new_component=new_component or "baseline",
                 status=status,
                 status_reason=status_reason,
@@ -304,31 +381,146 @@ class StreamDensityBenchmark:
             self._print_iteration(metrics)
             print(f"SWEEPING-STOP: {measurement_end.astimezone().isoformat()}")
             results["iterations"].append(asdict(metrics))
+            terminal_metrics = metrics
             
             # Track best iteration
             if metrics.passed and (
                 not best_metrics or metrics.num_scenes > best_metrics.num_scenes
             ):
                 best_metrics = metrics
-            
-            # DECISION: Continue or stop based on status
+
+            if status == STATUS_INVALID and not _is_recoverable_invalid(status_reason):
+                invalid_metrics = metrics
+                logger.error("Non-recoverable INVALID (%s) – stopping", status_reason)
+                break
+
+            if phase == "retry":
+                if status != STATUS_INVALID:
+                    # Resolve the parser's INVALID state before another
+                    # window, including when this complete retry is a valid
+                    # target miss.
+                    print("Recovery: RETRY")
+                    invalid_metrics = None
+                    unresolved_invalid = False
+                    if status == STATUS_PASS:
+                        if num_scenes not in passing_densities:
+                            passing_densities.append(num_scenes)
+                        phase = "sweep"
+                        num_scenes += self.config.scene_increment
+                        continue
+                    logger.info("Retry at %d was a valid target miss", num_scenes)
+                    results["limit_reason"] = status_reason
+                    results["failed_density"] = num_scenes
+                    break
+
+                # The one same-level retry was also invalid. Confirm the last
+                # lower passing density, then walk down through earlier passes.
+                confirmation_candidates = sorted(
+                    (n for n in passing_densities if n < num_scenes), reverse=True
+                )
+                if not confirmation_candidates:
+                    invalid_metrics = metrics
+                    break
+                phase = "confirm"
+                num_scenes = confirmation_candidates.pop(0)
+                confirmation_passes = 0
+                continue
+
+            if phase == "confirm":
+                if status == STATUS_PASS:
+                    previous_missing = frozenset()
+                    confirmation_passes += 1
+                    if confirmation_passes == 2:
+                        recovery_confirmed = True
+                        invalid_metrics = None
+                        unresolved_invalid = False
+                        break
+                    continue
+
+                # Confirmation must be two consecutive complete PASS windows.
+                # A missing sample or valid target miss steps down rather than
+                # being reclassified as a performance limit.
+                confirmation_passes = 0
+                if not confirmation_candidates:
+                    break
+                # A disappearing clone may not be required at the next density.
+                persistent = previous_missing & missing
+                if persistent:
+                    persistent &= self._expected_cameras(confirmation_candidates[0])
+                if persistent:
+                    invalid_metrics = metrics
+                    results["limit_reason"] = (
+                        f"persistent camera readiness timeout: {sorted(persistent)}"
+                    )
+                    results["recovery"]["reason"] = results["limit_reason"]
+                    logger.error("%s; stopping recovery", results["limit_reason"])
+                    break
+                previous_missing = missing
+                num_scenes = confirmation_candidates.pop(0)
+                continue
+
+            # Normal sweep decision.
             if status == STATUS_INVALID:
                 invalid_metrics = metrics
-                logger.error("Iteration %d INVALID (%s) – stopping", iteration, status_reason)
-                break
+                if not passing_densities:
+                    # Never mask an invalid baseline/infrastructure start.
+                    logger.error("Baseline INVALID (%s) – stopping", status_reason)
+                    break
+                results["recovery"].update({
+                    "attempted": True,
+                    "reason": status_reason,
+                    "failed_density": num_scenes,
+                })
+                results["limit_reason"] = status_reason
+                results["failed_density"] = num_scenes
+                unresolved_invalid = True
+                phase = "retry"
+                continue
             if not metrics.passed:
                 logger.info("Iteration %d failed (%s) – stopping", iteration, status_reason)
+                if best_metrics:
+                    results["performance_limit_established"] = not results["recovery"]["attempted"]
+                    results["limit_reason"] = status_reason
+                    results["failed_density"] = num_scenes
                 break
-            
-            # DECISION: Scale up for next iteration
+
+            if num_scenes not in passing_densities:
+                passing_densities.append(num_scenes)
             num_scenes += self.config.scene_increment
+
+        if attempt >= attempt_budget and unresolved_invalid:
+            results["limit_reason"] = "recovery attempt budget exhausted"
+            results["recovery"]["reason"] = results["limit_reason"]
         
         # Finalize results. Missing measurements make the whole run INVALID:
         # it never reports PASS, even if earlier densities passed.
         if best_metrics:
             results["max_scenes"] = best_metrics.num_scenes
             results["best_iteration"] = asdict(best_metrics)
-        if invalid_metrics:
+        if memory_aborted:
+            results["status"] = STATUS_INVALID
+            results["status_reason"] = f"memory threshold exceeded before {num_scenes} scene(s)"
+        elif recovery_confirmed:
+            # A previously passing but now unconfirmed higher level is not the
+            # recovered maximum.
+            best_metrics = terminal_metrics
+            results["max_scenes"] = num_scenes
+            results["best_iteration"] = asdict(terminal_metrics)
+            results["status"] = STATUS_PASS
+            results["met_target"] = True
+            results["performance_limit_established"] = False
+            results["status_reason"] = (
+                f"recovery confirmed at {num_scenes} scene(s) after invalid "
+                f"{results['failed_density']} scene(s): {results['limit_reason']}"
+            )
+            results["recovery"].update({
+                "confirmed": True,
+                "recovered_density": num_scenes,
+            })
+            # This is deliberately the final recovery marker: no measurement
+            # window may follow it.
+            print("Recovery: CONFIRMED")
+        elif invalid_metrics:
             results["status"] = STATUS_INVALID
             results["status_reason"] = (
                 f"{invalid_metrics.num_scenes} scene(s): {invalid_metrics.status_reason}"
@@ -565,7 +757,7 @@ class StreamDensityBenchmark:
     def _expected_cameras(self, num_scenes: int) -> set:
         """Scaled cameras running at *num_scenes*: the base camera and its clones.
 
-        POI scales by cloning one base camera (``<base>-2``, ``<base>-3``,
+        POI scales by cloning one base camera (``<base>-3``, ``<base>-4``,
         ...), named by ``benchmark_scale.py --get_new_component``. Other
         configured cameras are not scaled and are only required once they
         produce samples, because their video may contain no person of
@@ -611,7 +803,7 @@ class StreamDensityBenchmark:
         while pending:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(f"POI startup timeout, missing cameras: {sorted(pending)}")
+                raise CameraReadinessTimeout(pending)
             alerts = _summarise_alerts(_fetch_alerts_api(), since_ms, since_ms)
             pending.difference_update(s["id"] for s in alerts["samples"]
                                       if s["window"] == "measured" and s["latency_ms"] > 0)
@@ -1110,6 +1302,14 @@ def _camera_02_frames(duration: int) -> List[tuple]:
     return frames
 
 
+def _late_frame_diagnostics(frames: List[tuple], start: int, end: int, seconds: int) -> Dict[str, Any]:
+    on_time = {ts for ts, received in frames if start <= ts <= received < end}
+    late = {ts for ts, received in frames if start <= ts < end <= received < end + seconds * 1000}
+    late -= on_time
+    return {"tail_seconds": seconds, "late_frames": len(late),
+            "last_late_capture_before_end_ms": end - max(late) if late else None}
+
+
 def _frame_coverage(frames: List[tuple], start: int, end: int) -> Dict[str, Any]:
     last = last_received = start
     count = 0
@@ -1262,6 +1462,18 @@ def _determine_status(
     return STATUS_FAIL, f"{latency:.0f}ms > {target_latency_ms:.0f}ms"
 
 
+def _is_recoverable_invalid(reason: str) -> bool:
+    """Only absent camera evidence and POI readiness timeouts are recoverable."""
+    text = reason.lower()
+    return (
+        "poi startup timeout, missing cameras:" in text
+        or (
+            "no valid latency:" in text
+            and ("has no " in text or "no vlm or alerts samples" in text)
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # poi_scaling helper loader (loads from POI benchmark/ folder)
 # ---------------------------------------------------------------------------
@@ -1318,6 +1530,9 @@ def main():
     parser.add_argument("--camera_02_policy", choices=["strict", "verify_frames"],
                         default=os.environ.get("POI_CAMERA_02_POLICY", "strict"),
                         help="Experimental: verify Camera_02 MQTT frame coverage for silent windows")
+    parser.add_argument("--camera_02_tail_seconds", type=int,
+                        default=os.environ.get("POI_CAMERA_02_TAIL_SECONDS", "0"),
+                        help="Diagnostic MQTT observation after the window; does not extend the KPI")
 
     args = parser.parse_args()
     if args.camera_02_policy not in ("strict", "verify_frames"):
@@ -1340,6 +1555,7 @@ def main():
         latency_scope=args.latency_scope,
         vlm_application=args.vlm_application,
         camera_02_policy=args.camera_02_policy,
+        camera_02_tail_seconds=args.camera_02_tail_seconds,
     )
 
     benchmark = StreamDensityBenchmark(
