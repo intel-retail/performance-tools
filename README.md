@@ -33,6 +33,27 @@ python benchmark-scripts/benchmark.py \
 	--target_device GPU.1
 ```
 
+## POI invalid-window recovery
+
+`poi_stream_density.py` retries one missing-camera or POI camera-readiness
+`INVALID` window at the same density, but only after an earlier `PASS`. If the
+retry is still invalid, it scales POI down through previously passing
+densities and requires two consecutive fresh `PASS` windows. Baseline and
+non-missing-data invalidity are never recovered.
+If two consecutive lower levels time out waiting for the same camera and
+the next level would still require it, recovery stops as `INVALID`. A
+passing confirmation resets the timeout history.
+During confirmation, start-up samples from clones removed by scaling down
+remain in the raw evidence but do not reactivate those cameras. In-window
+samples and unscaled cameras retain the normal coverage requirements.
+
+Every attempt remains in the JSON. Recovery JSON records the failed density,
+reason, recovered density, and `performance_limit_established: false`.
+Machine-readable output emits `Recovery: RETRY` after a complete same-density
+retry, or one final `Recovery: CONFIRMED` after successful step-down. Scaling
+depends on POI's `benchmark_scale.py`/SWLP path supporting both increases and
+decreases in `--num_scenes`.
+
 ## Stream Density Comparison Report
 
 Combine saved stream-density runs into one offline HTML report with embedded

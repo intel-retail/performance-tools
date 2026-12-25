@@ -9,6 +9,27 @@ This file contains ALL benchmark logic including:
 - Scaling decisions
 
 POI only provides raw data via files and APIs.
+
+In steady_state with all_cameras, wait for a fresh alert from each scaled
+camera under one deadline before stabilisation. Measure for --measure_duration
+and exclude events completed during report collection. The default strict
+policy requires every previously active camera, including startup-only ones.
+
+Experimental: set POI_CAMERA_02_POLICY=verify_frames before running make
+or pass --camera_02_policy verify_frames with steady_state and all_cameras.
+Only an unscaled Camera_02 may report no event. Neither VLM nor alerts may
+have a measured sample for it, and the alerts snapshot must be available
+and complete. A full 500-alert response cannot establish absence of events.
+
+The storewide-lp-broker-1 container must provide mosquitto_sub. At least two
+distinct post-inference frames on scenescape/data/camera/Camera_02 must cover
+the window with no capture or receipt gap over five seconds, including both
+edges. This experimental threshold does not establish matching accuracy.
+See camera_02_health in raw/iterNN/latency_samples.json for gap locations.
+Only monitor a real measurement window, never a failed readiness attempt.
+Verified absence contributes no zero latency. Measured samples still count.
+Set POI_CAMERA_02_TAIL_SECONDS=6 with verify_frames to diagnose delayed
+delivery. Frames received after the window never repair its coverage or KPI.
 """
 
 import argparse
@@ -23,6 +44,8 @@ import subprocess
 import sys
 import time
 import psutil
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, UTC
 from dataclasses import dataclass, asdict
 from typing import Dict, Iterable, List, Optional, Any
@@ -30,6 +53,12 @@ from pathlib import Path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s  %(message)s")
 logger = logging.getLogger(__name__)
+
+
+class CameraReadinessTimeout(TimeoutError):
+    def __init__(self, pending: set):
+        self.missing = frozenset(pending)
+        super().__init__(f"POI startup timeout, missing cameras: {sorted(pending)}")
 
 
 @dataclass
@@ -58,6 +87,8 @@ class BenchmarkConfig:
     # Only VLM samples from this application are POI measurements; other
     # applications' metrics files may sit in the same directories.
     vlm_application: str = "Person-of-Interest"
+    camera_02_policy: str = "strict"
+    camera_02_tail_seconds: int = 0
 
 
 STATUS_PASS = "PASS"
@@ -68,12 +99,15 @@ STATUS_INVALID = "INVALID"
 AGGREGATE_VLM_ID = "person-of-interest"
 ALERTS_API_URL = "http://localhost:8000/api/v1/alerts"
 ALERTS_API_LIMIT = 200
+ALERTS_API_MAX_LIMIT = 500  # POI backend caps GET /api/v1/alerts at 500.
 
 
 @dataclass
 class IterationMetrics:
     """Metrics for one iteration"""
     num_scenes: int
+    attempt: int
+    recovery_phase: str  # sweep | retry | confirm
     new_component: Optional[str]
     status: str  # PASS | FAIL | INVALID
     status_reason: str
@@ -128,6 +162,14 @@ class StreamDensityBenchmark:
     
     def run(self) -> Dict[str, Any]:
         """Execute benchmark - makes all scaling decisions"""
+        monitor = self.config.camera_02_policy == "verify_frames"
+        tail = self.config.camera_02_tail_seconds
+        if tail < 0 or (tail and not monitor):
+            raise ValueError("Camera_02 tail requires verify_frames and a non-negative duration")
+        if monitor and (self.config.latency_window != "steady_state"
+                        or self.config.latency_scope != "all_cameras"
+                        or self.config.measure_duration <= 0):
+            raise ValueError("verify_frames requires steady_state, all_cameras and a positive measurement duration")
         self._print_header()
         
         results = {
@@ -142,6 +184,16 @@ class StreamDensityBenchmark:
             "status": STATUS_FAIL,
             "status_reason": "",
             "best_iteration": None,
+            "performance_limit_established": False,
+            "limit_reason": None,
+            "failed_density": None,
+            "recovery": {
+                "attempted": False,
+                "confirmed": False,
+                "reason": None,
+                "failed_density": None,
+                "recovered_density": None,
+            },
             "timestamp": datetime.now().isoformat()
         }
         
@@ -151,8 +203,28 @@ class StreamDensityBenchmark:
         max_iterations = 1 if self.config.single_run else self.config.max_iterations
         steady_state = self.config.latency_window == "steady_state"
         active_cameras: set = set()
-        
-        for iteration in range(1, max_iterations + 1):
+        phase = "sweep"
+        sweep_iterations = 0
+        attempt = 0
+        # A sweep level can have one retry, and confirmation can visit each
+        # previously passing level for at most two windows.
+        attempt_budget = max(1, max_iterations * 4)
+        passing_densities: List[int] = []
+        confirmation_candidates: List[int] = []
+        confirmation_passes = 0
+        previous_missing = frozenset()
+        memory_aborted = False
+        recovery_confirmed = False
+        unresolved_invalid = False
+        terminal_metrics = None
+
+        while attempt < attempt_budget:
+            if phase == "sweep":
+                if sweep_iterations >= max_iterations:
+                    break
+                sweep_iterations += 1
+            attempt += 1
+            iteration = attempt
             # Get new component name for this iteration
             new_component = self._get_new_component_name(num_scenes)
             
@@ -164,7 +236,8 @@ class StreamDensityBenchmark:
             
             # Check memory
             if not self._memory_safe():
-                logger.warning("Memory threshold exceeded – stopping")
+                memory_aborted = True
+                logger.error("Memory threshold exceeded – stopping")
                 break
             
             # Reset POI state
@@ -183,7 +256,24 @@ class StreamDensityBenchmark:
             
             # Wait for alert (tell POI to wait). Stream-density waits already
             # include the stabilisation sleep after the alert.
-            if self.config.single_run:
+            readiness_error = None
+            missing = frozenset()
+            if steady_state and self.config.latency_scope == "all_cameras":
+                cameras = self._expected_cameras(num_scenes)
+                if len(cameras) != num_scenes:
+                    raise RuntimeError(f"Cannot identify all {num_scenes} scaled POI cameras")
+                try:
+                    self._wait_for_cameras(cameras, datetime.now(UTC))
+                    got_alert = True
+                    time.sleep(self.config.stabilise_duration)
+                except CameraReadinessTimeout as exc:
+                    # A readiness timeout is measurement invalidity, not a
+                    # target miss. Keep it inside a complete WSF window.
+                    got_alert = False
+                    missing = exc.missing
+                    readiness_error = str(exc)
+                    logger.warning("%s at %d scenes: %s", phase, num_scenes, exc)
+            elif self.config.single_run:
                 got_alert = self._call_alert_script(
                     new_component,
                     self.config.benchmark_duration,
@@ -202,42 +292,67 @@ class StreamDensityBenchmark:
             # Samples whose frame timestamp precedes this mark are start-up
             # samples; only later samples count toward a steady-state KPI.
             steady_start = datetime.now(UTC) if steady_state else None
-            if steady_state and got_alert and self.config.measure_duration > 0:
-                logger.info(
-                    "Collecting steady-state samples for %ds", self.config.measure_duration
-                )
-                time.sleep(self.config.measure_duration)
-            
-            # ================================================================
-            # METRICS COLLECTION & LATENCY CALCULATION (IN PERFORMANCE TOOLS)
-            # ================================================================
-            
-            # Read raw metrics files written by POI
-            raw_metrics = self._collect_raw_metrics(iteration_start, steady_start)
+            print(f"SWEEPING-START: {(steady_start or iteration_start).astimezone().isoformat()}")
+            observe_frames = monitor and got_alert and self.config.measure_duration > 0
+            with (ThreadPoolExecutor(max_workers=1) if observe_frames else nullcontext()) as pool:
+                if pool is not None:
+                    frames = pool.submit(_camera_02_frames, self.config.measure_duration + tail)
+                if steady_state and got_alert and self.config.measure_duration > 0:
+                    logger.info("Collecting steady-state samples for %ds", self.config.measure_duration)
+                    time.sleep(self.config.measure_duration)
+                measurement_end = datetime.now(UTC)
+                raw_metrics = self._collect_raw_metrics(iteration_start, steady_start, measurement_end)
+                if pool is not None:
+                    observations = frames.result()
+                    start_ms = _to_epoch_ms(steady_start)
+                    end_ms = _to_epoch_ms(measurement_end)
+                    health = _frame_coverage(observations, start_ms, end_ms)
+                    if tail:
+                        health.update(_late_frame_diagnostics(observations, start_ms, end_ms, tail))
+                    raw_metrics["camera_02_health"] = health
+            scaled = self._expected_cameras(num_scenes)
+            active_cameras.update(scaled)
+            active_cameras.update(_cameras_with_samples(raw_metrics))
+            if phase == "confirm":
+                # Completions during scale-down can reintroduce retired clones.
+                # Keep any clone still producing evidence in the KPI window.
+                retired = self._expected_cameras(results["failed_density"]) - scaled
+                measured = {
+                    camera for source in ("vlm", "alerts")
+                    for camera, counts in ((raw_metrics.get(source) or {}).get("ids") or {}).items()
+                    if counts["measured"]["count"]
+                }
+                active_cameras.difference_update(retired - measured)
+            required = active_cameras.copy()
+            if observe_frames and "Camera_02" not in scaled:
+                if _verified_no_event(raw_metrics):
+                    required.discard("Camera_02")
+                else:
+                    required.add("Camera_02")
             raw_dir = self._save_raw_evidence(iteration, raw_metrics)
 
             # Save alert thumbnails for this iteration (best-effort).
             _save_alert_thumbnails(self.config.results_dir, iteration=iteration, since=iteration_start)
             
             # Calculate latency from raw metrics (PURE PERFORMANCE TOOLS LOGIC)
-            # Every camera running at this density must have KPI samples:
-            # all scaled cameras, plus any camera seen earlier or seen only
-            # during this iteration's start-up.
-            active_cameras.update(self._expected_cameras(num_scenes))
-            active_cameras.update(_cameras_with_samples(raw_metrics))
             selection = self._calculate_latency_from_metrics(
                 raw_metrics, 
                 component_filter=new_component,
                 metric_type=self.config.latency_metric,
                 scope=self.config.latency_scope,
-                required_cameras=active_cameras,
+                required_cameras=required,
             )
             status, status_reason = _determine_status(
                 selection, got_alert, new_component, self.config.target_latency_ms
             )
+            if readiness_error:
+                status = STATUS_INVALID
+                status_reason = readiness_error
             
             metrics = IterationMetrics(
                 num_scenes=num_scenes,
+                attempt=attempt,
+                recovery_phase=phase,
                 new_component=new_component or "baseline",
                 status=status,
                 status_reason=status_reason,
@@ -264,32 +379,148 @@ class StreamDensityBenchmark:
             
             # Store iteration
             self._print_iteration(metrics)
+            print(f"SWEEPING-STOP: {measurement_end.astimezone().isoformat()}")
             results["iterations"].append(asdict(metrics))
+            terminal_metrics = metrics
             
             # Track best iteration
             if metrics.passed and (
                 not best_metrics or metrics.num_scenes > best_metrics.num_scenes
             ):
                 best_metrics = metrics
-            
-            # DECISION: Continue or stop based on status
+
+            if status == STATUS_INVALID and not _is_recoverable_invalid(status_reason):
+                invalid_metrics = metrics
+                logger.error("Non-recoverable INVALID (%s) – stopping", status_reason)
+                break
+
+            if phase == "retry":
+                if status != STATUS_INVALID:
+                    # Resolve the parser's INVALID state before another
+                    # window, including when this complete retry is a valid
+                    # target miss.
+                    print("Recovery: RETRY")
+                    invalid_metrics = None
+                    unresolved_invalid = False
+                    if status == STATUS_PASS:
+                        if num_scenes not in passing_densities:
+                            passing_densities.append(num_scenes)
+                        phase = "sweep"
+                        num_scenes += self.config.scene_increment
+                        continue
+                    logger.info("Retry at %d was a valid target miss", num_scenes)
+                    results["limit_reason"] = status_reason
+                    results["failed_density"] = num_scenes
+                    break
+
+                # The one same-level retry was also invalid. Confirm the last
+                # lower passing density, then walk down through earlier passes.
+                confirmation_candidates = sorted(
+                    (n for n in passing_densities if n < num_scenes), reverse=True
+                )
+                if not confirmation_candidates:
+                    invalid_metrics = metrics
+                    break
+                phase = "confirm"
+                num_scenes = confirmation_candidates.pop(0)
+                confirmation_passes = 0
+                continue
+
+            if phase == "confirm":
+                if status == STATUS_PASS:
+                    previous_missing = frozenset()
+                    confirmation_passes += 1
+                    if confirmation_passes == 2:
+                        recovery_confirmed = True
+                        invalid_metrics = None
+                        unresolved_invalid = False
+                        break
+                    continue
+
+                # Confirmation must be two consecutive complete PASS windows.
+                # A missing sample or valid target miss steps down rather than
+                # being reclassified as a performance limit.
+                confirmation_passes = 0
+                if not confirmation_candidates:
+                    break
+                # A disappearing clone may not be required at the next density.
+                persistent = previous_missing & missing
+                if persistent:
+                    persistent &= self._expected_cameras(confirmation_candidates[0])
+                if persistent:
+                    invalid_metrics = metrics
+                    results["limit_reason"] = (
+                        f"persistent camera readiness timeout: {sorted(persistent)}"
+                    )
+                    results["recovery"]["reason"] = results["limit_reason"]
+                    logger.error("%s; stopping recovery", results["limit_reason"])
+                    break
+                previous_missing = missing
+                num_scenes = confirmation_candidates.pop(0)
+                continue
+
+            # Normal sweep decision.
             if status == STATUS_INVALID:
                 invalid_metrics = metrics
-                logger.error("Iteration %d INVALID (%s) – stopping", iteration, status_reason)
-                break
+                if not passing_densities:
+                    # Never mask an invalid baseline/infrastructure start.
+                    logger.error("Baseline INVALID (%s) – stopping", status_reason)
+                    break
+                results["recovery"].update({
+                    "attempted": True,
+                    "reason": status_reason,
+                    "failed_density": num_scenes,
+                })
+                results["limit_reason"] = status_reason
+                results["failed_density"] = num_scenes
+                unresolved_invalid = True
+                phase = "retry"
+                continue
             if not metrics.passed:
                 logger.info("Iteration %d failed (%s) – stopping", iteration, status_reason)
+                if best_metrics:
+                    results["performance_limit_established"] = not results["recovery"]["attempted"]
+                    results["limit_reason"] = status_reason
+                    results["failed_density"] = num_scenes
                 break
-            
-            # DECISION: Scale up for next iteration
+
+            if num_scenes not in passing_densities:
+                passing_densities.append(num_scenes)
             num_scenes += self.config.scene_increment
+
+        if attempt >= attempt_budget and unresolved_invalid:
+            results["limit_reason"] = "recovery attempt budget exhausted"
+            results["recovery"]["reason"] = results["limit_reason"]
         
         # Finalize results. Missing measurements make the whole run INVALID:
         # it never reports PASS, even if earlier densities passed.
         if best_metrics:
             results["max_scenes"] = best_metrics.num_scenes
             results["best_iteration"] = asdict(best_metrics)
-        if invalid_metrics:
+        if memory_aborted:
+            results["status"] = STATUS_INVALID
+            results["status_reason"] = f"memory threshold exceeded before {num_scenes} scene(s)"
+        elif recovery_confirmed:
+            # A previously passing but now unconfirmed higher level is not the
+            # recovered maximum.
+            best_metrics = terminal_metrics
+            results["max_scenes"] = num_scenes
+            results["best_iteration"] = asdict(terminal_metrics)
+            results["status"] = STATUS_PASS
+            results["met_target"] = True
+            results["performance_limit_established"] = False
+            results["status_reason"] = (
+                f"recovery confirmed at {num_scenes} scene(s) after invalid "
+                f"{results['failed_density']} scene(s): {results['limit_reason']}"
+            )
+            results["recovery"].update({
+                "confirmed": True,
+                "recovered_density": num_scenes,
+            })
+            # This is deliberately the final recovery marker: no measurement
+            # window may follow it.
+            print("Recovery: CONFIRMED")
+        elif invalid_metrics:
             results["status"] = STATUS_INVALID
             results["status_reason"] = (
                 f"{invalid_metrics.num_scenes} scene(s): {invalid_metrics.status_reason}"
@@ -311,7 +542,7 @@ class StreamDensityBenchmark:
     # ========================================================================
     
     def _collect_raw_metrics(
-        self, since: datetime, steady_start: Optional[datetime] = None
+        self, since: datetime, steady_start: Optional[datetime], end: datetime
     ) -> Dict[str, Any]:
         """
         Collect raw metrics from POI's metrics files and API.
@@ -326,27 +557,31 @@ class StreamDensityBenchmark:
         """
         since_ms = _to_epoch_ms(since)
         steady_ms = _to_epoch_ms(steady_start) if steady_start else None
+        end_ms = _to_epoch_ms(end)
         raw_metrics: Dict[str, Any] = {
             "window": {
                 "mode": self.config.latency_window,
                 "iteration_start_ms": since_ms,
                 "steady_start_ms": steady_ms,
+                "measurement_end_ms": end_ms,
                 "collected_at_ms": _to_epoch_ms(datetime.now(UTC)),
             },
         }
         
         # Read VLM metrics files (written by POI's alert_service.py)
-        raw_metrics['vlm'] = self._read_vlm_metrics_files(since_ms, steady_ms)
+        raw_metrics['vlm'] = self._read_vlm_metrics_files(since_ms, steady_ms, end_ms)
         
         # Read alerts API (provided by POI)
-        alerts_payload = _fetch_alerts_api()
-        raw_metrics['alerts'] = _summarise_alerts(alerts_payload, since_ms, steady_ms)
+        limit = (ALERTS_API_MAX_LIMIT if self.config.camera_02_policy == "verify_frames"
+                 else ALERTS_API_LIMIT)
+        alerts_payload = _fetch_alerts_api(limit=limit)
+        raw_metrics['alerts'] = _summarise_alerts(alerts_payload, since_ms, steady_ms, end_ms, limit=limit)
         raw_metrics['_alerts_payload'] = alerts_payload
         
         return raw_metrics
     
     def _read_vlm_metrics_files(
-        self, since_ms: int, steady_ms: Optional[int] = None
+        self, since_ms: int, steady_ms: Optional[int] = None, end_ms: Optional[int] = None
     ) -> Dict[str, Any]:
         """
         Parse VLM application metrics files.
@@ -378,7 +613,7 @@ class StreamDensityBenchmark:
                         seen.add(key)
                         samples.append(sample)
 
-        result = _bucket_samples(samples, since_ms, steady_ms)
+        result = _bucket_samples(samples, since_ms, steady_ms, end_ms)
         result["files"] = files
         if not result["ids"]:
             logger.warning("No VLM metrics samples in this iteration's window")
@@ -483,6 +718,8 @@ class StreamDensityBenchmark:
             with open(os.path.join(raw_dir, "latency_samples.json"), "w") as fh:
                 json.dump({
                     "window": raw_metrics.get("window"),
+                    **({"camera_02_health": raw_metrics["camera_02_health"]}
+                       if "camera_02_health" in raw_metrics else {}),
                     "vlm": raw_metrics.get("vlm", {}).get("samples"),
                     "alerts": raw_metrics.get("alerts", {}).get("samples"),
                 }, fh, indent=2)
@@ -520,7 +757,7 @@ class StreamDensityBenchmark:
     def _expected_cameras(self, num_scenes: int) -> set:
         """Scaled cameras running at *num_scenes*: the base camera and its clones.
 
-        POI scales by cloning one base camera (``<base>-2``, ``<base>-3``,
+        POI scales by cloning one base camera (``<base>-3``, ``<base>-4``,
         ...), named by ``benchmark_scale.py --get_new_component``. Other
         configured cameras are not scaled and are only required once they
         produce samples, because their video may contain no person of
@@ -556,6 +793,23 @@ class StreamDensityBenchmark:
             return result.stdout.strip()
         return None
     
+    def _wait_for_cameras(self, cameras: set, since: datetime) -> None:
+        """Require fresh alerts from all scaled cameras under a shared deadline."""
+        pending = cameras.copy()
+        since_ms = _to_epoch_ms(since)
+        timeout = (self.config.benchmark_duration if self.config.single_run
+                   else self.config.max_alert_wait)
+        deadline = time.monotonic() + timeout
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CameraReadinessTimeout(pending)
+            alerts = _summarise_alerts(_fetch_alerts_api(), since_ms, since_ms)
+            pending.difference_update(s["id"] for s in alerts["samples"]
+                                      if s["window"] == "measured" and s["latency_ms"] > 0)
+            if pending:
+                time.sleep(min(3, remaining))
+
     def _wait_for_alert_with_retry(
         self, component_name: Optional[str], iteration_start: datetime
     ) -> bool:
@@ -898,7 +1152,8 @@ def _latency_stats(values: List[float]) -> Dict[str, Any]:
 
 
 def _bucket_samples(
-    samples: List[Dict[str, Any]], since_ms: int, steady_ms: Optional[int]
+    samples: List[Dict[str, Any]], since_ms: int, steady_ms: Optional[int],
+    end_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Split this iteration's samples into KPI-window and start-up buckets.
 
@@ -910,6 +1165,8 @@ def _bucket_samples(
     startup: Dict[str, List[float]] = {}
     kept: List[Dict[str, Any]] = []
     for sample in samples:
+        if end_ms is not None and sample["end_ms"] >= end_ms:
+            continue
         if sample["end_ms"] < since_ms or sample["latency_ms"] < 0:
             continue
         is_startup = steady_ms is not None and sample["start_ms"] < steady_ms
@@ -945,7 +1202,8 @@ def _fetch_alerts_api(url: str = ALERTS_API_URL, limit: int = ALERTS_API_LIMIT) 
 
 
 def _summarise_alerts(
-    alerts: Optional[list], since_ms: int, steady_ms: Optional[int]
+    alerts: Optional[list], since_ms: int, steady_ms: Optional[int],
+    end_ms: Optional[int] = None, *, limit: int = ALERTS_API_LIMIT,
 ) -> Dict[str, Any]:
     """Alert counts and latency samples (dispatched_at - frame timestamp).
 
@@ -965,21 +1223,28 @@ def _summarise_alerts(
         return _to_epoch_ms(dt)
 
     samples: List[Dict[str, Any]] = []
+    incomplete_camera_02 = False
     for alert in alerts:
         camera_id = (alert.get("match") or {}).get("camera_id") or alert.get("camera_id", "unknown")
         frame_ts = alert.get("timestamp", "")
         dispatched_ts = alert.get("dispatched_at", "")
         if not frame_ts or not dispatched_ts:
+            incomplete_camera_02 |= camera_id == "Camera_02"
             continue
         try:
             start, end = parse_ms(frame_ts), parse_ms(dispatched_ts)
         except (ValueError, TypeError) as e:
+            incomplete_camera_02 |= camera_id == "Camera_02"
             logger.debug("Failed to parse alert timestamps: %s", e)
             continue
+        if camera_id == "Camera_02" and end < start:
+            incomplete_camera_02 = True
         samples.append({"id": camera_id, "start_ms": start, "end_ms": end,
                         "latency_ms": float(end - start)})
 
-    result = _bucket_samples(samples, since_ms, steady_ms)
+    result = _bucket_samples(samples, since_ms, steady_ms, end_ms)
+    if incomplete_camera_02:
+        result["incomplete_camera_02"] = True
     by_camera: Dict[str, int] = {}
     for sample in result["samples"]:
         by_camera[sample["id"]] = by_camera.get(sample["id"], 0) + 1
@@ -987,7 +1252,7 @@ def _summarise_alerts(
         "available": True,
         "total_alerts": len(result["samples"]),
         "alerts_by_camera": by_camera,
-        "truncated": len(alerts) >= ALERTS_API_LIMIT,
+        "truncated": len(alerts) >= limit,
     })
     return result
 
@@ -1008,6 +1273,82 @@ def _per_camera(data: Dict[str, Any], key: str) -> Dict[str, Dict[str, Any]]:
         for cam, v in (data.get("ids") or {}).items()
         if cam != AGGREGATE_VLM_ID
     }
+
+
+def _camera_02_frames(duration: int) -> List[tuple]:
+    """Keep only capture and receipt times, never MQTT payloads or images."""
+    cmd = ["timeout", str(duration + 4), "docker", "exec", "storewide-lp-broker-1",
+           "mosquitto_sub", "--quiet", "-R", "-W", str(duration), "-t", "scenescape/data/camera/Camera_02"]
+    frames = []
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as process:
+        for line in process.stdout:
+            received = _to_epoch_ms(datetime.now(UTC))
+            try:
+                data = json.loads(line)
+                if not isinstance(data, dict) or data.get("id") != "Camera_02":
+                    continue
+                timestamp = data.get("timestamp")
+                if not isinstance(timestamp, str):
+                    continue
+                captured = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if captured.tzinfo is not None:
+                frames.append((_to_epoch_ms(captured), received))
+    # mosquitto_sub returns MOSQ_ERR_TIMEOUT when its -W deadline expires.
+    if process.returncode not in (0, 27):
+        logger.error("Camera_02 MQTT monitor exited with status %s", process.returncode)
+        return []
+    return frames
+
+
+def _late_frame_diagnostics(frames: List[tuple], start: int, end: int, seconds: int) -> Dict[str, Any]:
+    on_time = {ts for ts, received in frames if start <= ts <= received < end}
+    late = {ts for ts, received in frames if start <= ts < end <= received < end + seconds * 1000}
+    late -= on_time
+    return {"tail_seconds": seconds, "late_frames": len(late),
+            "last_late_capture_before_end_ms": end - max(late) if late else None}
+
+
+def _frame_coverage(frames: List[tuple], start: int, end: int) -> Dict[str, Any]:
+    last = last_received = start
+    count = 0
+    capture_gap = receipt_gap = 0
+    capture_at = receipt_at = "empty"
+    for captured, received in frames:
+        if not start <= captured <= received < end or (count and captured <= last):
+            continue
+        if captured - last > capture_gap:
+            capture_gap = captured - last
+            capture_at = "internal" if count else "leading"
+        if received - last_received > receipt_gap:
+            receipt_gap = received - last_received
+            receipt_at = "internal" if count else "leading"
+        count += 1
+        last = captured
+        last_received = received
+    if end - last > capture_gap:
+        capture_gap = end - last
+        capture_at = "trailing" if count else "empty"
+    if end - last_received > receipt_gap:
+        receipt_gap = end - last_received
+        receipt_at = "trailing" if count else "empty"
+    max_gap = max(capture_gap, receipt_gap)
+    return {"frames": count, "max_gap_ms": max_gap, "verified": count >= 2 and max_gap <= 5000,
+            "capture_gap_ms": capture_gap, "capture_gap_at": capture_at,
+            "receipt_gap_ms": receipt_gap, "receipt_gap_at": receipt_at}
+
+
+def _verified_no_event(raw: Dict[str, Any]) -> bool:
+    health = raw["camera_02_health"]
+    alerts = raw["alerts"]
+    measured = any(source.get("ids", {}).get("Camera_02", {}).get("measured", {}).get("count")
+                   for source in (raw["vlm"], alerts))
+    no_event = (not measured and health["verified"] and alerts["available"]
+                and not alerts["truncated"] and not alerts.get("incomplete_camera_02"))
+    health["verified_no_event"] = no_event
+    logger.info("Camera_02: %s", health)
+    return no_event
 
 
 def _cameras_with_samples(raw_metrics: Dict[str, Any]) -> set:
@@ -1121,6 +1462,18 @@ def _determine_status(
     return STATUS_FAIL, f"{latency:.0f}ms > {target_latency_ms:.0f}ms"
 
 
+def _is_recoverable_invalid(reason: str) -> bool:
+    """Only absent camera evidence and POI readiness timeouts are recoverable."""
+    text = reason.lower()
+    return (
+        "poi startup timeout, missing cameras:" in text
+        or (
+            "no valid latency:" in text
+            and ("has no " in text or "no vlm or alerts samples" in text)
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # poi_scaling helper loader (loads from POI benchmark/ folder)
 # ---------------------------------------------------------------------------
@@ -1174,8 +1527,16 @@ def main():
     parser.add_argument("--vlm_application", default="Person-of-Interest",
                         help="Only VLM samples with this application= value are used "
                              "(empty string disables the filter)")
+    parser.add_argument("--camera_02_policy", choices=["strict", "verify_frames"],
+                        default=os.environ.get("POI_CAMERA_02_POLICY", "strict"),
+                        help="Experimental: verify Camera_02 MQTT frame coverage for silent windows")
+    parser.add_argument("--camera_02_tail_seconds", type=int,
+                        default=os.environ.get("POI_CAMERA_02_TAIL_SECONDS", "0"),
+                        help="Diagnostic MQTT observation after the window; does not extend the KPI")
 
     args = parser.parse_args()
+    if args.camera_02_policy not in ("strict", "verify_frames"):
+        parser.error("Invalid POI_CAMERA_02_POLICY")
 
     config = BenchmarkConfig(
         target_latency_ms=args.target_latency_ms,
@@ -1193,6 +1554,8 @@ def main():
         measure_duration=args.measure_duration,
         latency_scope=args.latency_scope,
         vlm_application=args.vlm_application,
+        camera_02_policy=args.camera_02_policy,
+        camera_02_tail_seconds=args.camera_02_tail_seconds,
     )
 
     benchmark = StreamDensityBenchmark(
